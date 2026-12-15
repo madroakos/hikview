@@ -3,10 +3,16 @@
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 
+mod aac;
+mod audio;
 mod sink;
+#[allow(dead_code)] // used by the login dialog, which arrives with the main window
+mod store;
 mod video;
 mod window;
 
+pub use aac::Aac;
+pub use audio::Audio;
 pub use sink::Sink;
 
 pub fn init() {}
@@ -21,28 +27,6 @@ pub fn run_with_ui(f: impl FnOnce() + Send + 'static) {
     app.activate();
     std::thread::spawn(f);
     app.run();
-}
-
-pub struct Audio;
-
-impl Audio {
-    pub fn new(_rate: u32) -> Result<Audio, String> {
-        Err("audio output is not implemented on macOS yet".into())
-    }
-
-    pub fn play(&self, _pcm: &[i16]) {}
-}
-
-pub struct Aac {
-    pub rate: u32,
-}
-
-impl Aac {
-    pub fn new(_cfg: crate::aac::Config) -> Result<Aac, String> {
-        Err("AAC audio is not implemented on macOS yet".into())
-    }
-
-    pub fn feed(&mut self, _payload: &[u8], _out: &mut Vec<i16>) {}
 }
 
 pub mod gui {

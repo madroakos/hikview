@@ -165,31 +165,12 @@ mod tests {
             return;
         };
         super::super::video::mf_startup();
-        let (prof, fi, ch) = (
-            (adts[2] >> 6) + 1,
-            (adts[2] >> 2) & 0xF,
-            ((adts[2] & 1) << 2) | (adts[3] >> 6),
-        );
-        let asc = (((prof as u16) << 11) | ((fi as u16) << 7) | ((ch as u16) << 3)).to_be_bytes();
-        let rate = [
-            96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000,
-        ][fi as usize];
-        let cfg = Config {
-            asc: asc.to_vec(),
-            rate,
-            chans: ch as u32,
-            size_len: 13,
-            index_len: 3,
-        };
+        let (cfg, aus) = crate::aac::parse_adts(&adts);
+        let rate = cfg.rate;
         let mut a = Aac::new(cfg).unwrap();
-        let (mut i, mut pcm) = (0, vec![]);
-        while i + 7 <= adts.len() {
-            let len = (((adts[i + 3] & 3) as usize) << 11)
-                | ((adts[i + 4] as usize) << 3)
-                | (adts[i + 5] as usize >> 5);
-            let hl = if adts[i + 1] & 1 == 1 { 7 } else { 9 };
-            a.decode(&adts[i + hl..i + len], &mut pcm);
-            i += len;
+        let mut pcm = vec![];
+        for au in aus {
+            a.decode(au, &mut pcm);
         }
         let rms =
             (pcm.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / pcm.len().max(1) as f64).sqrt();

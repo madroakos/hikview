@@ -62,6 +62,38 @@ fn unhex(s: &str) -> Vec<u8> {
         .collect()
 }
 
+/// Parses an ADTS clip into decoder settings and its access units (test fixtures only).
+#[cfg(all(test, any(windows, target_os = "macos")))]
+pub fn parse_adts(adts: &[u8]) -> (Config, Vec<&[u8]>) {
+    let (prof, fi, ch) = (
+        (adts[2] >> 6) + 1,
+        (adts[2] >> 2) & 0xF,
+        ((adts[2] & 1) << 2) | (adts[3] >> 6),
+    );
+    let asc = (((prof as u16) << 11) | ((fi as u16) << 7) | ((ch as u16) << 3)).to_be_bytes();
+    let rate = [
+        96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000,
+    ][fi as usize];
+    let cfg = Config {
+        asc: asc.to_vec(),
+        rate,
+        chans: ch as u32,
+        size_len: 13,
+        index_len: 3,
+    };
+    let mut aus = Vec::new();
+    let mut i = 0;
+    while i + 7 <= adts.len() {
+        let len = (((adts[i + 3] & 3) as usize) << 11)
+            | ((adts[i + 4] as usize) << 3)
+            | (adts[i + 5] as usize >> 5);
+        let header = if adts[i + 1] & 1 == 1 { 7 } else { 9 };
+        aus.push(&adts[i + header..i + len]);
+        i += len;
+    }
+    (cfg, aus)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,6 +1,10 @@
 //! Small `key=value` settings file in the HikView data folder (no secrets here; logins are saved separately).
 
 use std::path::PathBuf;
+use std::sync::Mutex;
+
+/// Serializes read-modify-write: several sessions may save their window position at once.
+static SET_LOCK: Mutex<()> = Mutex::new(());
 
 /// The HikView data folder.
 pub fn dir() -> Option<PathBuf> {
@@ -36,6 +40,7 @@ pub fn get(key: &str) -> Option<String> {
 }
 
 pub fn set(key: &str, value: &str) {
+    let _guard = SET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(p) = path() else { return };
     let mut kv: Vec<_> = all().into_iter().filter(|(k, _)| k != key).collect();
     kv.push((key.into(), value.replace(['\r', '\n'], " ")));
