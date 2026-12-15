@@ -5,8 +5,8 @@ use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 
 mod aac;
 mod audio;
+pub mod gui;
 mod sink;
-#[allow(dead_code)] // used by the login dialog, which arrives with the main window
 mod store;
 mod video;
 mod window;
@@ -27,11 +27,4 @@ pub fn run_with_ui(f: impl FnOnce() + Send + 'static) {
     app.activate();
     std::thread::spawn(f);
     app.run();
-}
-
-pub mod gui {
-    pub fn run() {
-        eprintln!("HikView: the macOS main window is not built yet.");
-        std::process::exit(1);
-    }
 }

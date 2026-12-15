@@ -1,7 +1,5 @@
 #![windows_subsystem = "windows"]
 #![cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
-// the macOS main window, and with it player::play, arrives in a later change
-#![cfg_attr(target_os = "macos", allow(dead_code))]
 
 mod aac;
 mod depack;
@@ -9,6 +7,10 @@ mod depack;
 mod frames;
 mod net;
 mod settings;
+
+#[cfg(any(target_os = "macos", all(test, not(windows))))]
+#[path = "macos/retry.rs"]
+mod retry;
 
 #[cfg(windows)]
 #[path = "windows/mod.rs"]

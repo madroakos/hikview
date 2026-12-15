@@ -27,7 +27,7 @@ struct Shared {
 
 struct Entry {
     window: Retained<NSWindow>,
-    delegate: Retained<Delegate>,
+    _delegate: Retained<Delegate>,
 }
 
 thread_local! {
@@ -76,6 +76,20 @@ impl Drop for Handle {
             }
         });
     }
+}
+
+/// Closes every camera window still open.
+pub fn close_all() {
+    let entries: Vec<Entry> =
+        WINDOWS.with(|windows| windows.borrow_mut().drain().map(|(_, e)| e).collect());
+    if entries.is_empty() {
+        return;
+    }
+    for entry in entries {
+        entry.window.close();
+        GRAVEYARD.with(|graveyard| graveyard.borrow_mut().push(entry));
+    }
+    clear_graveyard_later();
 }
 
 pub fn open(
@@ -130,7 +144,7 @@ pub fn open(
                 id,
                 Entry {
                     window: window.clone(),
-                    delegate,
+                    _delegate: delegate,
                 },
             );
         });

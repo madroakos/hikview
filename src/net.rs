@@ -561,6 +561,7 @@ fn isapi(ip: &str, port: u16, l: &Login, method: &str, path: &str, body: &str) -
 }
 
 /// The channel XML with its video set to plain H.264 (H.265+ / smart codec off), or None if it has no codec field.
+#[cfg(any(windows, test))]
 pub fn to_h264(xml: &str) -> Option<String> {
     let (a, b) = (
         xml.find("<videoCodecType>")? + "<videoCodecType>".len(),
@@ -582,6 +583,7 @@ pub fn to_h264(xml: &str) -> Option<String> {
 }
 
 /// Switches one stream (101, 102, …) to H.264 on the device. Ok(true) if the device wants a reboot.
+#[cfg(windows)]
 pub fn set_h264(ip: &str, port: u16, l: &Login, stream: u32) -> Result<bool> {
     let path = format!("/ISAPI/Streaming/channels/{stream}");
     let xml = isapi_get(ip, port, l, &path)?;
