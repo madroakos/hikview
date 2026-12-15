@@ -4,6 +4,8 @@ mod aac;
 mod audio;
 mod depack;
 mod gui;
+mod hevc;
+mod lav;
 mod net;
 mod pacer;
 mod player;

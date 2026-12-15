@@ -37,11 +37,15 @@ audio. It's built to stay out of the way: a ~450 KB exe with video decoded and s
    No extra files needed.
    - **H.264**: works on every Windows 10/11 PC.
    - **H.265/HEVC**: needs Microsoft's **HEVC Video Extensions** from the Microsoft Store.
-2. **Fallback: `ffplay.exe`.** If Windows can't decode a stream, because there's no HEVC
-   extension or no GPU video support, HikView pipes that stream to `ffplay.exe`. It looks
+2. **H.265 fallback: LAV Video Decoder.** If the Media Foundation path fails, HikView
+   tries the installed 64-bit DirectShow decoder from K-Lite or LAV Filters. This also
+   works in a CrossOver bottle with the 64-bit filter registered. The playback log
+   identifies the LAV path.
+3. **Fallback: `ffplay.exe`.** If neither decoder path can play the stream, HikView
+   pipes it to `ffplay.exe`. It looks
    next to `hikview.exe` first, then on `PATH`. Get it from an FFmpeg build such as
    https://www.gyan.dev/ffmpeg/builds/ (FFmpeg is LGPL/GPL and is not bundled here).
-3. With neither, HikView offers to **switch that camera's stream to H.264 on the device**
+4. With no available decoder, HikView offers to **switch that camera's stream to H.264 on the device**
    (one click, through ISAPI; it then plays natively everywhere), or opens the Store page for
    HEVC Video Extensions.
 
@@ -75,8 +79,9 @@ cargo build --release
 The exe is `target\release\hikview.exe`; the icon and manifest are embedded at build time
 (`res/`). Run the tests with `cargo test`.
 
-Developer check without a camera: `hikview.exe --play-file clip.h264` plays a raw Annex-B
-file through the same output path. The result goes to the log.
+Developer check without a camera: `hikview.exe --play-file testdata/320x240.h265` or
+`hikview.exe --play-file clip.h264` plays a raw Annex-B file through the same output
+path. The result goes to the log.
 
 ## Layout
 
@@ -85,6 +90,7 @@ file through the same output path. The result goes to the log.
 | `src/net.rs` | SADP discovery, RTSP + digest auth, SDP, ISAPI camera list |
 | `src/depack.rs` | RTP → H.264/H.265 NAL units, stream decryption, G.711 |
 | `src/video.rs` | Media Foundation decoder + D3D11 rendering |
+| `src/lav.rs` | H.265 fallback using the installed LAV DirectShow decoder |
 | `src/audio.rs` | WASAPI output |
 | `src/aac.rs` | AAC over RTP (RFC 3640) through Windows' AAC decoder |
 | `src/settings.rs` | Remembered options and window positions |
