@@ -1,5 +1,7 @@
 #![windows_subsystem = "windows"]
 #![cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
+// the macOS main window, and with it player::play, arrives in a later change
+#![cfg_attr(target_os = "macos", allow(dead_code))]
 
 mod aac;
 mod depack;
@@ -10,6 +12,10 @@ mod settings;
 
 #[cfg(windows)]
 #[path = "windows/mod.rs"]
+mod platform;
+
+#[cfg(target_os = "macos")]
+#[path = "macos/mod.rs"]
 mod platform;
 
 #[cfg(any(windows, target_os = "macos"))]

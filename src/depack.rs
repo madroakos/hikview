@@ -58,7 +58,8 @@ pub fn valid_param_set(n: &[u8], h265: bool) -> bool {
     ) && n[2] & 0x03 == 0
 }
 
-/// Where an RTP packet belongs in its stream.
+/// Where an RTP packet belongs in its stream. Windows' decoder finds the pictures without it.
+#[cfg_attr(windows, allow(dead_code))]
 #[derive(Clone, Copy, Debug)]
 pub struct Packet {
     pub seq: u16,

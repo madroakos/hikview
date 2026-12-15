@@ -35,6 +35,82 @@ features = [
     "Win32_UI_WindowsAndMessaging",
 ]
 
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2 = "0.6"
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-app-kit]
+version = "0.3"
+default-features = false
+features = [
+    "std",
+    "NSApplication",
+    "NSEvent",
+    "NSGraphics",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSView",
+    "NSWindow",
+    "objc2-quartz-core",
+]
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-av-foundation]
+version = "0.3"
+default-features = false
+features = [
+    "std",
+    "block2",
+    "AVAnimation",
+    "AVQueuedSampleBufferRendering",
+    "AVSampleBufferDisplayLayer",
+    "AVSampleBufferVideoRenderer",
+    "AVVideoPerformanceMetrics",
+    "objc2-core-media",
+    "objc2-quartz-core",
+]
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-core-foundation]
+version = "0.3"
+default-features = false
+features = ["std", "CFArray", "CFDictionary", "CFNumber", "CFString"]
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-core-graphics]
+version = "0.3"
+default-features = false
+features = ["std", "CGColor"]
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-core-media]
+version = "0.3"
+default-features = false
+features = [
+    "std",
+    "CMBase",
+    "CMBlockBuffer",
+    "CMFormatDescription",
+    "CMSampleBuffer",
+    "CMSync",
+    "CMTime",
+]
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-foundation]
+version = "0.3"
+default-features = false
+features = [
+    "std",
+    "NSArray",
+    "NSGeometry",
+    "NSNotification",
+    "NSObject",
+    "NSString",
+]
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-quartz-core]
+version = "0.3"
+default-features = false
+features = ["std", "CALayer", "objc2-core-foundation", "objc2-core-graphics"]
+
 [build-dependencies]
 embed-resource = "3.0.12"
 

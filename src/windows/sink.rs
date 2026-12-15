@@ -86,7 +86,7 @@ impl Sink {
         }
     }
 
-    pub fn video(&mut self, annexb: &[u8]) -> Result<(), String> {
+    pub fn video(&mut self, annexb: &[u8], _at: crate::depack::Packet) -> Result<(), String> {
         if annexb.is_empty() {
             return Ok(());
         }

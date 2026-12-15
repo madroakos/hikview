@@ -280,7 +280,7 @@ fn session(
             let Some(depack::Rtp {
                 payload: range,
                 ext,
-                ..
+                at,
             }) = depack::parse_rtp(pkt)
             else {
                 continue;
@@ -293,7 +293,7 @@ fn session(
                     if dp.err.is_some() {
                         break;
                     }
-                    sink.video(&vbuf).map_err(fatal)?;
+                    sink.video(&vbuf, at).map_err(fatal)?;
                 }
                 2 => {
                     pcm.clear();
@@ -380,12 +380,20 @@ pub fn play_file(path: &str) -> Result<String, String> {
     let data = std::fs::read(path).map_err(|e| e.to_string())?;
     let h265 = path.ends_with(".h265") || path.ends_with(".hevc");
     let mut sink = Sink::open(h265, "HikView test", (800, 450), false, None)?;
+    let units = depack::split_annexb(&data);
+    let last = units.len().saturating_sub(1);
     let mut nals = 0;
-    for nal in depack::split_annexb(&data) {
+    for (seq, nal) in units.iter().enumerate() {
         if !sink.alive() {
             break;
         }
-        sink.video(nal)?;
+        // raw files carry no RTP header: number the units, keep one timestamp, and mark only the end
+        let at = depack::Packet {
+            seq: seq as u16,
+            ts: 0,
+            marker: seq == last,
+        };
+        sink.video(nal, at)?;
         nals += 1;
         std::thread::sleep(Duration::from_millis(8));
     }
