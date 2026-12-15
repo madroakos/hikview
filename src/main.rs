@@ -7,6 +7,7 @@ mod gui;
 mod hevc;
 mod lav;
 mod net;
+mod pacer;
 mod player;
 mod settings;
 mod store;
