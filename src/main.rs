@@ -3,6 +3,8 @@
 
 mod aac;
 mod depack;
+#[cfg(not(windows))]
+mod frames;
 mod net;
 mod settings;
 

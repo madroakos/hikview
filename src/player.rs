@@ -277,14 +277,19 @@ fn session(
             let ch = acc[i + 1];
             let pkt = &mut acc[i + 4..i + 4 + len];
             i += 4 + len;
-            let Some((range, enc)) = depack::parse_rtp(pkt) else {
+            let Some(depack::Rtp {
+                payload: range,
+                ext,
+                ..
+            }) = depack::parse_rtp(pkt)
+            else {
                 continue;
             };
             let payload = &mut pkt[range];
             match ch {
                 0 => {
                     vbuf.clear();
-                    dp.feed(&mut vbuf, payload, enc);
+                    dp.feed(&mut vbuf, payload, ext);
                     if dp.err.is_some() {
                         break;
                     }
