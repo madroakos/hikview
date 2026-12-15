@@ -81,13 +81,9 @@ pub fn parse_rtp(p: &[u8]) -> Option<(std::ops::Range<usize>, bool)> {
 
 /// Splits an Annex-B byte stream into NAL units, each keeping its start code.
 pub fn split_annexb(d: &[u8]) -> Vec<&[u8]> {
-    let starts: Vec<usize> = (0..d.len().saturating_sub(3))
-        .filter(|&i| {
-            d[i] == 0
-                && d[i + 1] == 0
-                && (d[i + 2] == 1 || (d[i + 2] == 0 && d.get(i + 3) == Some(&1)))
-        })
-        .filter(|&i| i == 0 || d[i - 1] != 0)
+    let starts: Vec<usize> = (0..d.len().saturating_sub(2))
+        .filter(|&i| d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1)
+        .map(|i| if i > 0 && d[i - 1] == 0 { i - 1 } else { i })
         .collect();
     starts
         .iter()
@@ -418,6 +414,12 @@ mod tests {
         let d = [0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 2, 0, 0, 0, 1, 0x65, 3];
         let n = super::split_annexb(&d);
         assert_eq!(n, vec![&d[0..6], &d[6..11], &d[11..]]);
+    }
+
+    #[test]
+    fn split_annexb_after_a_nal_ending_in_zero() {
+        let d = [0, 0, 0, 1, 0x67, 0, 0, 0, 0, 1, 0x68, 2];
+        assert_eq!(split_annexb(&d), vec![&d[..6], &d[6..]]);
     }
 
     #[test]
