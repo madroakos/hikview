@@ -183,6 +183,45 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
+const CASCADE: i32 = 32;
+
+/// Moves `rc` by (CASCADE, CASCADE), keeping its size, until no taken window's top-left
+/// corner is within 24 px of `rc`'s on both axes. Terminates because the corner marches
+/// away from every fixed point.
+fn cascade_spot(mut rc: RECT, taken: &[RECT]) -> RECT {
+    while taken
+        .iter()
+        .any(|t| (t.left - rc.left).abs() <= 24 && (t.top - rc.top).abs() <= 24)
+    {
+        rc.left += CASCADE;
+        rc.right += CASCADE;
+        rc.top += CASCADE;
+        rc.bottom += CASCADE;
+    }
+    rc
+}
+
+/// Nudges `rc` off any other visible, non-minimized video window ("HikViewVideo" or
+/// ffplay's "SDL_app"), so a second playback opens beside the first instead of on top of it.
+pub fn free_spot(rc: RECT, skip: Option<HWND>) -> RECT {
+    let mut taken = Vec::new();
+    unsafe {
+        for class in [w!("HikViewVideo"), w!("SDL_app")] {
+            let mut h = FindWindowExW(None, None, class, None).ok();
+            while let Some(w) = h {
+                if Some(w) != skip && IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool() {
+                    let mut r = RECT::default();
+                    if GetWindowRect(w, &mut r).is_ok() {
+                        taken.push(r);
+                    }
+                }
+                h = FindWindowExW(None, Some(w), class, None).ok();
+            }
+        }
+    }
+    cascade_spot(rc, &taken)
+}
+
 /// Creates a video window on the calling thread (which must then call `pump`).
 /// `pos` is a remembered outer window rect; it is used only if it is still on a monitor.
 pub fn create_window(
@@ -232,7 +271,7 @@ pub fn create_window(
         } else {
             WINDOW_EX_STYLE(0)
         };
-        CreateWindowExW(
+        let hwnd = CreateWindowExW(
             ex,
             w!("HikViewVideo"),
             &HSTRING::from(title),
@@ -246,7 +285,24 @@ pub fn create_window(
             Some(inst),
             None,
         )
-        .map_err(e("CreateWindow"))
+        .map_err(e("CreateWindow"))?;
+        // CW_USEDEFAULT (or a remembered rect) can still land on another video window.
+        let mut actual = RECT::default();
+        if GetWindowRect(hwnd, &mut actual).is_ok() {
+            let free = free_spot(actual, Some(hwnd));
+            if (free.left, free.top) != (actual.left, actual.top) {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    free.left,
+                    free.top,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+        Ok(hwnd)
     }
 }
 
@@ -631,6 +687,25 @@ impl Video {
 mod tests {
     use super::*;
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+
+    #[test]
+    fn cascade_spot_moves_off_taken_corners() {
+        let rc = RECT {
+            left: 100,
+            top: 50,
+            right: 300,
+            bottom: 200,
+        };
+        assert_eq!(cascade_spot(rc, &[]), rc);
+        let moved = cascade_spot(rc, &[rc]);
+        assert_eq!((moved.left, moved.top), (132, 82));
+        assert_eq!(
+            (moved.right - moved.left, moved.bottom - moved.top),
+            (rc.right - rc.left, rc.bottom - rc.top)
+        );
+        let stacked = cascade_spot(rc, &[rc, moved]);
+        assert_eq!((stacked.left, stacked.top), (164, 114));
+    }
 
     #[test]
     fn hevc_decoder_survives_setup_and_decodes() {
