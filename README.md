@@ -45,6 +45,9 @@ audio. It's built to stay out of the way: a ~450 KB exe with video decoded and s
    (one click, through ISAPI; it then plays natively everywhere), or opens the Store page for
    HEVC Video Extensions.
 
+Frames are shown on the camera's own timestamps, held in a 200 ms buffer, so uneven
+network delivery doesn't stutter the picture.
+
 **Tip:** set your cameras to **H.264** in the device's web page or the iVMS app for the
 lightest, extension-free playback.
 
@@ -86,6 +89,7 @@ file through the same output path. The result goes to the log.
 | `src/aac.rs` | AAC over RTP (RFC 3640) through Windows' AAC decoder |
 | `src/settings.rs` | Remembered options and window positions |
 | `src/player.rs` | One camera session; ffplay fallback |
+| `src/pacer.rs` | Playout buffer: frames and audio on the camera's timestamps |
 | `src/store.rs` | DPAPI-protected saved logins |
 | `src/gui.rs` | The window (native-windows-gui) |
 

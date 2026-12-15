@@ -5,6 +5,7 @@ mod audio;
 mod depack;
 mod gui;
 mod net;
+mod pacer;
 mod player;
 mod settings;
 mod store;

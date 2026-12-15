@@ -57,9 +57,9 @@ pub fn valid_param_set(n: &[u8], h265: bool) -> bool {
     ) && n[2] & 0x03 == 0
 }
 
-/// Where the payload sits in an RTP packet, and whether the header-extension bit is set
-/// (Hikvision flags encrypted packets with it).
-pub fn parse_rtp(p: &[u8]) -> Option<(std::ops::Range<usize>, bool)> {
+/// Where the payload sits in an RTP packet, its timestamp, and whether the
+/// header-extension bit is set (Hikvision flags encrypted packets with it).
+pub fn parse_rtp(p: &[u8]) -> Option<(std::ops::Range<usize>, u32, bool)> {
     if p.len() < 12 {
         return None;
     }
@@ -76,7 +76,8 @@ pub fn parse_rtp(p: &[u8]) -> Option<(std::ops::Range<usize>, bool)> {
         }
         off += 4 + u16::from_be_bytes([p[off + 2], p[off + 3]]) as usize * 4;
     }
-    (off <= end).then_some((off..end, ext))
+    let ts = u32::from_be_bytes([p[4], p[5], p[6], p[7]]);
+    (off <= end).then_some((off..end, ts, ext))
 }
 
 #[derive(Default)]
@@ -387,12 +388,13 @@ mod tests {
 
     #[test]
     fn rtp_extension_and_padding() {
-        let mut p = vec![0x90u8 | 0x20, 96, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]; // V2, ext, padding
+        let mut p = vec![0x90u8 | 0x20, 96, 0, 1, 0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0]; // V2, ext, padding
         p.extend([0xAB, 0xAC, 0, 1, 1, 2, 3, 4]); // ext header: 1 word
         p.extend([0x65, 9, 9]);
         p.extend([0, 2]); // 2 bytes padding
-        let (r, ext) = parse_rtp(&p).unwrap();
+        let (r, ts, ext) = parse_rtp(&p).unwrap();
         assert!(ext);
+        assert_eq!(ts, 0x12345678);
         assert_eq!(&p[r], &[0x65, 9, 9]);
     }
 

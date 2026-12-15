@@ -4,6 +4,7 @@ use crate::aac::Aac;
 use crate::audio::Audio;
 use crate::depack::{self, Depack};
 use crate::net::{self, Login, Rtsp};
+use crate::pacer::{self, Pacer};
 use crate::settings;
 use crate::video::{self, Video};
 use std::io::{ErrorKind, Read, Write};
@@ -431,6 +432,9 @@ fn session(
         video::set_title(*h, &shown);
     }
 
+    // frames and audio wait out a fixed buffer, then go out on the camera's own timestamps
+    let mut video_q = Pacer::<Vec<u8>>::new(90_000);
+    let mut audio_q = Pacer::<Vec<u8>>::new(a.as_ref().map_or(8000, |a| a.rate.max(8000)));
     let mut dp = Depack::new(h265, &r.login.code);
     let mut acc = std::mem::take(&mut s.buf);
     let mut tmp = vec![0u8; 64 * 1024];
@@ -442,6 +446,7 @@ fn session(
     let (mut last_data, mut last_ping, mut last_rect) =
         (Instant::now(), Instant::now(), Instant::now());
     let mut switched = false;
+    let mut worst_video = Duration::ZERO;
 
     let result = loop {
         if !sink.alive() {
@@ -467,10 +472,11 @@ fn session(
             let ch = acc[i + 1];
             let pkt = &mut acc[i + 4..i + 4 + len];
             i += 4 + len;
-            let Some((range, enc)) = depack::parse_rtp(pkt) else {
+            let Some((range, ts, enc)) = depack::parse_rtp(pkt) else {
                 continue;
             };
             let payload = &mut pkt[range];
+            let now = Instant::now();
             match ch {
                 0 => {
                     vbuf.clear();
@@ -478,55 +484,14 @@ fn session(
                     if dp.err.is_some() {
                         break;
                     }
-                    if vbuf.is_empty() {
-                        continue;
-                    }
-                    if let Err(e) = sink.video(&vbuf) {
-                        if !sink.alive() {
-                            break; // the user closed ffplay between checks
-                        }
-                        // GPU path failed mid-stream: hand over to ffplay once
-                        if switched || !matches!(sink, Sink::Native(..)) {
-                            return Err(fatal(e));
-                        }
-                        switched = true;
-                        let size = if r.sub { (800, 450) } else { (1280, 720) };
-                        *sink = fallback(h265, &shown, r.on_top, size, *rect, &e).map_err(fatal)?;
+                    if !vbuf.is_empty() {
+                        video_q.push(ts, now, std::mem::take(&mut vbuf));
                     }
                 }
                 2 => {
-                    pcm.clear();
-                    let rate = match ain.as_mut() {
-                        Some(AudioIn::G711 { alaw, rate }) => {
-                            pcm.extend(payload.iter().map(|&b| {
-                                if *alaw {
-                                    depack::alaw(b)
-                                } else {
-                                    depack::ulaw(b)
-                                }
-                            }));
-                            *rate
-                        }
-                        Some(AudioIn::Aac(dec)) => {
-                            dec.feed(payload, &mut pcm);
-                            dec.rate
-                        }
-                        None => continue,
-                    };
-                    if pcm.is_empty() {
-                        continue;
+                    if ain.is_some() {
+                        audio_q.push(ts, now, payload.to_vec());
                     }
-                    if speaker.is_none() {
-                        match Audio::new(rate) {
-                            Ok(a) => speaker = Some(a),
-                            Err(e) => {
-                                note(format!("{}: no audio ({e})", r.title));
-                                ain = None;
-                                continue;
-                            }
-                        }
-                    }
-                    speaker.as_ref().unwrap().play(&pcm);
                 }
                 _ => {}
             }
@@ -535,11 +500,79 @@ fn session(
         if let Some(e) = dp.err {
             break Err(fatal(e));
         }
+        // show and play everything that has come due
+        let now = Instant::now();
+        while let Some(f) = video_q.pop_due(now) {
+            let t0 = Instant::now();
+            let res = sink.video(&f);
+            worst_video = worst_video.max(t0.elapsed());
+            if let Err(e) = res {
+                if !sink.alive() {
+                    break; // the user closed ffplay between checks
+                }
+                // GPU path failed mid-stream: hand over to ffplay once
+                if switched || !matches!(sink, Sink::Native(..)) {
+                    return Err(fatal(e));
+                }
+                switched = true;
+                let size = if r.sub { (800, 450) } else { (1280, 720) };
+                *sink = fallback(h265, &shown, r.on_top, size, *rect, &e).map_err(fatal)?;
+            }
+        }
+        while let Some(ap) = audio_q.pop_due(now) {
+            pcm.clear();
+            let rate = match ain.as_mut() {
+                Some(AudioIn::G711 { alaw, rate }) => {
+                    pcm.extend(ap.iter().map(|&b| {
+                        if *alaw {
+                            depack::alaw(b)
+                        } else {
+                            depack::ulaw(b)
+                        }
+                    }));
+                    *rate
+                }
+                Some(AudioIn::Aac(dec)) => {
+                    dec.feed(&ap, &mut pcm);
+                    dec.rate
+                }
+                None => continue,
+            };
+            if pcm.is_empty() {
+                continue;
+            }
+            if speaker.is_none() {
+                match Audio::new(rate) {
+                    Ok(a) => speaker = Some(a),
+                    Err(e) => {
+                        note(format!("{}: no audio ({e})", r.title));
+                        ain = None;
+                        continue;
+                    }
+                }
+            }
+            speaker.as_ref().unwrap().play(&pcm);
+        }
         if last_ping.elapsed() > Duration::from_secs(25) {
             let _ = s.send("GET_PARAMETER", &base, &[]); // keeps the RTSP session from timing out
             last_ping = Instant::now();
         }
-        match s.sock.read(&mut tmp) {
+        // With nothing queued, keep the blocking read (its 30 ms timeout keeps the window
+        // responsive). With something queued, poll without blocking and sleep until the
+        // next due item, so items go out on time.
+        let next = video_q
+            .next_due()
+            .into_iter()
+            .chain(audio_q.next_due())
+            .min();
+        if next.is_some() {
+            s.sock.set_nonblocking(true).ok();
+        }
+        let got = s.sock.read(&mut tmp);
+        if next.is_some() {
+            s.sock.set_nonblocking(false).ok(); // writes stay blocking
+        }
+        match got {
             Ok(0) => break Err(retry("the camera closed the stream")),
             Ok(n) => {
                 acc.extend_from_slice(&tmp[..n]);
@@ -548,6 +581,10 @@ fn session(
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                 if last_data.elapsed() > Duration::from_secs(10) {
                     break Err(retry("no data for 10 s"));
+                }
+                if let Some(due) = next {
+                    let wait = due.saturating_duration_since(Instant::now());
+                    std::thread::sleep(wait.min(Duration::from_millis(10)));
                 }
             }
             Err(e) => break Err(retry(format!("connection lost: {e}"))),
@@ -570,6 +607,14 @@ fn session(
             r.title, v.frames
         ));
     }
+    log(&format!(
+        "{}: {}/{} video packets arrived more than {} ms late; slowest decode and draw {} ms",
+        r.title,
+        video_q.late,
+        video_q.pushed,
+        pacer::DELAY.as_millis(),
+        worst_video.as_millis()
+    ));
     result
 }
 
