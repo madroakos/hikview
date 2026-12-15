@@ -137,6 +137,7 @@ dependencies = [
  "native-windows-derive",
  "native-windows-gui",
  "windows",
+ "windows-core",
 ]
 
 [[package]]

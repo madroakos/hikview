@@ -81,6 +81,81 @@ pub fn find_mft(
     }
 }
 
+/// Picks NV12 as the decoder's output type and computes the frame size and crop.
+fn set_output_type(dec: &IMFTransform) -> R<((u32, u32), RECT)> {
+    unsafe {
+        for i in 0.. {
+            let t = dec
+                .GetOutputAvailableType(0, i)
+                .map_err(e("no NV12 output"))?;
+            if t.GetGUID(&MF_MT_SUBTYPE).ok() != Some(MFVideoFormat_NV12) {
+                continue;
+            }
+            dec.SetOutputType(0, &t, 0).map_err(e("decoder output"))?;
+            let fs = t.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0);
+            let frame = ((fs >> 32) as u32, fs as u32);
+            let mut crop = RECT {
+                left: 0,
+                top: 0,
+                right: frame.0 as i32,
+                bottom: frame.1 as i32,
+            };
+            // MFVideoArea: OffsetX(fract u16, value i16), OffsetY(...), Area(cx i32, cy i32)
+            let mut a = [0u8; 16];
+            if t.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut a, None)
+                .is_ok()
+            {
+                let (x, y) = (
+                    i16::from_le_bytes([a[2], a[3]]) as i32,
+                    i16::from_le_bytes([a[6], a[7]]) as i32,
+                );
+                let (cx, cy) = (
+                    i32::from_le_bytes(a[8..12].try_into().unwrap()),
+                    i32::from_le_bytes(a[12..16].try_into().unwrap()),
+                );
+                if cx > 0 && cy > 0 {
+                    crop = RECT {
+                        left: x,
+                        top: y,
+                        right: x + cx,
+                        bottom: y + cy,
+                    };
+                }
+            }
+            return Ok((frame, crop));
+        }
+    }
+    unreachable!()
+}
+
+/// Negotiates the decoder's input and output types without needing a GPU.
+fn set_types(dec: &IMFTransform, h265: bool) -> R<((u32, u32), RECT)> {
+    unsafe {
+        let input = MFCreateMediaType().map_err(e("media type"))?;
+        input
+            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+            .map_err(e("media type"))?;
+        input
+            .SetGUID(
+                &MF_MT_SUBTYPE,
+                if h265 {
+                    &MFVideoFormat_HEVC
+                } else {
+                    &MFVideoFormat_H264
+                },
+            )
+            .map_err(e("media type"))?;
+        if h265 {
+            // placeholder size: the real one arrives via MF_E_TRANSFORM_STREAM_CHANGE once the stream is read
+            input
+                .SetUINT64(&MF_MT_FRAME_SIZE, (1920u64 << 32) | 1080)
+                .map_err(e("media type"))?;
+        }
+        dec.SetInputType(0, &input, 0).map_err(e("decoder input"))?;
+        set_output_type(dec)
+    }
+}
+
 // ───────────────────────────── window ─────────────────────────────
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -275,22 +350,10 @@ impl Video {
             dec.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr.as_raw() as usize)
                 .map_err(e("GPU decoding unavailable"))?;
 
-            let input = MFCreateMediaType().map_err(e("media type"))?;
-            input
-                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-                .map_err(e("media type"))?;
-            input
-                .SetGUID(
-                    &MF_MT_SUBTYPE,
-                    if h265 {
-                        &MFVideoFormat_HEVC
-                    } else {
-                        &MFVideoFormat_H264
-                    },
-                )
-                .map_err(e("media type"))?;
-            dec.SetInputType(0, &input, 0).map_err(e("decoder input"))?;
+            let (frame, crop) = set_types(&dec, h265)?;
 
+            // GetOutputStreamInfo must come after SetOutputType: the HEVC decoder
+            // dereferences its output type there and crashes on a still-null one.
             let info = dec.GetOutputStreamInfo(0).map_err(e("decoder"))?;
             if info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 == 0 {
                 return Err("decoder does not hand out GPU frames".into());
@@ -319,7 +382,7 @@ impl Video {
                 .map_err(e("swap chain"))?;
             let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
 
-            let mut v = Video {
+            let v = Video {
                 hwnd,
                 vdev: device.cast().map_err(e("video device"))?,
                 vctx: ctx.cast().map_err(e("video context"))?,
@@ -330,68 +393,16 @@ impl Video {
                 vp: None,
                 in_views: vec![],
                 out_view: None,
-                frame: (0, 0),
-                crop: RECT::default(),
+                frame,
+                crop,
                 client: (0, 0),
                 ts: 0,
                 frames: 0,
             };
-            v.set_output_type()?;
             let _ = v.dec.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
             let _ = v.dec.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
             Ok(v)
         }
-    }
-
-    fn set_output_type(&mut self) -> R<()> {
-        unsafe {
-            for i in 0.. {
-                let t = self
-                    .dec
-                    .GetOutputAvailableType(0, i)
-                    .map_err(e("no NV12 output"))?;
-                if t.GetGUID(&MF_MT_SUBTYPE).ok() != Some(MFVideoFormat_NV12) {
-                    continue;
-                }
-                self.dec
-                    .SetOutputType(0, &t, 0)
-                    .map_err(e("decoder output"))?;
-                let fs = t.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0);
-                self.frame = ((fs >> 32) as u32, fs as u32);
-                self.crop = RECT {
-                    left: 0,
-                    top: 0,
-                    right: self.frame.0 as i32,
-                    bottom: self.frame.1 as i32,
-                };
-                // MFVideoArea: OffsetX(fract u16, value i16), OffsetY(...), Area(cx i32, cy i32)
-                let mut a = [0u8; 16];
-                if t.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut a, None)
-                    .is_ok()
-                {
-                    let (x, y) = (
-                        i16::from_le_bytes([a[2], a[3]]) as i32,
-                        i16::from_le_bytes([a[6], a[7]]) as i32,
-                    );
-                    let (cx, cy) = (
-                        i32::from_le_bytes(a[8..12].try_into().unwrap()),
-                        i32::from_le_bytes(a[12..16].try_into().unwrap()),
-                    );
-                    if cx > 0 && cy > 0 {
-                        self.crop = RECT {
-                            left: x,
-                            top: y,
-                            right: x + cx,
-                            bottom: y + cy,
-                        };
-                    }
-                }
-                self.vp = None;
-                self.in_views.clear();
-                return Ok(());
-            }
-        }
-        unreachable!()
     }
 
     /// Feeds Annex-B data (one or more NAL units with start codes) and shows any decoded frames.
@@ -438,7 +449,11 @@ impl Video {
                     }
                 }
                 Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
-                Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE => self.set_output_type()?,
+                Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    (self.frame, self.crop) = set_output_type(&self.dec)?;
+                    self.vp = None;
+                    self.in_views.clear();
+                }
                 Err(err) => return Err(format!("decode: {}", err.message())),
             }
         }
@@ -609,5 +624,72 @@ impl Video {
             self.frames += 1;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+
+    #[test]
+    fn hevc_decoder_survives_setup_and_decodes() {
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+            mf_startup();
+            let Some(dec) = find_decoder(true) else {
+                eprintln!("skip: no HEVC decoder installed (HEVC Video Extensions)");
+                return;
+            };
+            let attrs = dec.GetAttributes().unwrap();
+            attrs.SetUINT32(&CODECAPI_AVLowLatencyMode, 1).unwrap();
+            let (mut frame, mut crop) = set_types(&dec, true).unwrap();
+            dec.GetOutputStreamInfo(0).unwrap();
+
+            let mut ts = 0i64;
+            let mut decoded = 0u32;
+            for nal in crate::depack::annex_b_units(include_bytes!("../testdata/320x240.h265")) {
+                let buf = MFCreateMemoryBuffer(nal.len() as u32).unwrap();
+                let mut p = std::ptr::null_mut();
+                buf.Lock(&mut p, None, None).unwrap();
+                std::ptr::copy_nonoverlapping(nal.as_ptr(), p, nal.len());
+                buf.Unlock().unwrap();
+                buf.SetCurrentLength(nal.len() as u32).unwrap();
+                let s = MFCreateSample().unwrap();
+                s.AddBuffer(&buf).unwrap();
+                ts += 33_333;
+                s.SetSampleTime(ts).unwrap();
+                dec.ProcessInput(0, &s, 0).unwrap();
+
+                loop {
+                    let info = dec.GetOutputStreamInfo(0).unwrap();
+                    let sample = MFCreateSample().unwrap();
+                    sample
+                        .AddBuffer(&MFCreateMemoryBuffer(info.cbSize.max(1)).unwrap())
+                        .unwrap();
+                    let mut out = [MFT_OUTPUT_DATA_BUFFER {
+                        dwStreamID: 0,
+                        pSample: ManuallyDrop::new(Some(sample)),
+                        dwStatus: 0,
+                        pEvents: ManuallyDrop::new(None),
+                    }];
+                    let mut status = 0u32;
+                    let r = dec.ProcessOutput(0, &mut out, &mut status);
+                    drop(ManuallyDrop::take(&mut out[0].pSample));
+                    drop(ManuallyDrop::take(&mut out[0].pEvents));
+                    match r {
+                        Ok(()) => decoded += 1,
+                        Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
+                        Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                            (frame, crop) = set_output_type(&dec).unwrap();
+                        }
+                        Err(err) => panic!("ProcessOutput: {}", err.message()),
+                    }
+                }
+            }
+            assert!(decoded > 0, "no frame decoded");
+            assert!(frame.0 >= 320 && frame.1 >= 240);
+            assert_eq!((crop.right - crop.left, crop.bottom - crop.top), (320, 240));
+        }
     }
 }
