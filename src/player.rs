@@ -533,6 +533,10 @@ fn session(
                         if !sink.alive() {
                             break; // the user closed ffplay between checks
                         }
+                        // the new window takes this one's place, so free the place first
+                        if let Sink::Native(h, _) = sink {
+                            video::close_window(*h);
+                        }
                         let size = if r.sub { (800, 450) } else { (1280, 720) };
                         *sink = match sink {
                             Sink::Native(_, WindowDecoder::MediaFoundation(_)) => {
