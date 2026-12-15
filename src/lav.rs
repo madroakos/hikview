@@ -1,10 +1,11 @@
 //! DirectShow playback through the installed 64-bit LAV Video Decoder.
 
 use crate::{depack, hevc};
+use std::ffi::c_void;
 use std::mem::ManuallyDrop;
-use std::ptr::{copy_nonoverlapping, null};
+use std::ptr::{copy_nonoverlapping, null, null_mut};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering::Relaxed};
 use windows::Win32::Foundation::{E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, HWND, RECT, S_FALSE, S_OK};
 use windows::Win32::Media::DirectShow::*;
 use windows::Win32::Media::IReferenceClock;
@@ -39,6 +40,8 @@ unsafe impl Sync for GraphPin {}
 struct AnnexBSource {
     peer: Mutex<Option<GraphPin>>,
     state: AtomicI32,
+    // Not counted: the graph owns its filters, and clears this before it goes away.
+    graph: AtomicPtr<c_void>,
 }
 
 impl IPersist_Impl for AnnexBSource_Impl {
@@ -95,14 +98,22 @@ impl IBaseFilter_Impl for AnnexBSource_Impl {
 
     fn QueryFilterInfo(&self, info: *mut FILTER_INFO) -> windows::core::Result<()> {
         let info = unsafe { info.as_mut() }.ok_or(E_POINTER)?;
-        *info = FILTER_INFO::default();
+        let graph = self.graph.load(Relaxed);
+        // Windows refuses to connect pins whose filter does not name its graph.
+        let graph = unsafe { IFilterGraph::from_raw_borrowed(&graph) }.cloned();
+        *info = FILTER_INFO {
+            pGraph: ManuallyDrop::new(graph),
+            ..Default::default()
+        };
         let filter_name = w!("HikView Annex-B Source");
         let name = unsafe { filter_name.as_wide() };
         info.achName[..name.len()].copy_from_slice(name);
         Ok(())
     }
 
-    fn JoinFilterGraph(&self, _: Ref<IFilterGraph>, _: &PCWSTR) -> windows::core::Result<()> {
+    fn JoinFilterGraph(&self, graph: Ref<IFilterGraph>, _: &PCWSTR) -> windows::core::Result<()> {
+        let graph = graph.as_ref().map_or(null_mut(), |g| g.as_raw());
+        self.graph.store(graph, Relaxed);
         Ok(())
     }
 
@@ -515,6 +526,33 @@ impl Drop for LavGraph {
             let _ = self.allocator.Decommit();
             let _ = self.graph.Disconnect(&self.input);
             let _ = self.graph.Disconnect(&self.source);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+
+    fn graph_of(filter: &IBaseFilter) -> Option<IFilterGraph> {
+        let mut info = FILTER_INFO::default();
+        unsafe { filter.QueryFilterInfo(&mut info).unwrap() };
+        ManuallyDrop::into_inner(info.pGraph)
+    }
+
+    #[test]
+    fn source_names_the_graph_it_is_in() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let graph: IGraphBuilder =
+                CoCreateInstance(&CLSID_FilterGraph, None, CLSCTX_INPROC_SERVER).unwrap();
+            let source: IBaseFilter = AnnexBSource::default().into();
+            assert!(graph_of(&source).is_none());
+            graph.AddFilter(&source, w!("source")).unwrap();
+            assert_eq!(graph_of(&source), Some(graph.cast().unwrap()));
+            graph.RemoveFilter(&source).unwrap();
+            assert!(graph_of(&source).is_none());
         }
     }
 }
