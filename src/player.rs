@@ -16,6 +16,7 @@ use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::JobObjects::*;
 use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
 
 /// H.265 with no usable playback backend: the GUI offers fixes.
 pub const ERR_NO_HEVC: &str = "This camera sends H.265, which this PC can't decode.";
@@ -159,25 +160,32 @@ fn fallback(
     };
     log(&format!("{title}: falling back to ffplay ({why})"));
     // same window size/place as the native window; otherwise ffplay opens at the video's own size,
-    // which for HD can be larger than the screen (title bar off-screen)
-    let (w, h, left, top) = match pos {
-        Some(p) => (
-            (p.right - p.left - 16).max(160),
-            (p.bottom - p.top - 39).max(120),
-            Some(p.left + 8),
-            Some(p.top + 31),
-        ),
-        None => (size.0, size.1, None, None),
-    };
+    // which for HD can be larger than the screen (title bar off-screen). ffplay's frame adds
+    // 16 px of width and 39 px of height over the video size.
+    let outer = pos.unwrap_or_else(|| {
+        let (w, h) = (size.0 + 16, size.1 + 39);
+        let (left, top) = unsafe {
+            (
+                (GetSystemMetrics(SM_CXSCREEN) - w) / 2,
+                (GetSystemMetrics(SM_CYSCREEN) - h) / 2,
+            )
+        };
+        RECT {
+            left,
+            top,
+            right: left + w,
+            bottom: top + h,
+        }
+    });
+    let outer = video::free_spot(outer, None);
     let geo: Vec<String> = [
-        ("-x", Some(w)),
-        ("-y", Some(h)),
-        ("-left", left),
-        ("-top", top),
+        ("-x", (outer.right - outer.left - 16).max(160)),
+        ("-y", (outer.bottom - outer.top - 39).max(120)),
+        ("-left", outer.left + 8),
+        ("-top", outer.top + 31),
     ]
     .into_iter()
-    .filter_map(|(k, v)| v.map(|v| [k.to_string(), v.to_string()]))
-    .flatten()
+    .flat_map(|(k, v)| [k.to_string(), v.to_string()])
     .collect();
     let ff_title = format!("{title} (ffplay)");
     let mut args = vec![
@@ -524,6 +532,10 @@ fn session(
                     if let Err(e) = sink.video(&vbuf) {
                         if !sink.alive() {
                             break; // the user closed ffplay between checks
+                        }
+                        // the new window takes this one's place, so free the place first
+                        if let Sink::Native(h, _) = sink {
+                            video::close_window(*h);
                         }
                         let size = if r.sub { (800, 450) } else { (1280, 720) };
                         *sink = match sink {

@@ -9,6 +9,12 @@ use native_windows_gui as nwg;
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{
+    IDNO, IDYES, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
+    MB_YESNOCANCEL, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MessageBoxW,
+};
+use windows::core::HSTRING;
 
 enum Msg {
     Devices(Vec<Device>),
@@ -244,6 +250,19 @@ impl App {
         self.status.set_text(s);
     }
 
+    /// MessageBoxW with MB_TOPMOST: nwg's own modal boxes can open behind an always-on-top
+    /// video window, and a hidden modal box locks the main window.
+    fn message_box(&self, text: &str, title: &str, flags: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+        unsafe {
+            MessageBoxW(
+                self.window.handle.hwnd().map(|h| HWND(h.cast())),
+                &HSTRING::from(text),
+                &HSTRING::from(title),
+                flags | MB_TOPMOST | MB_SETFOREGROUND,
+            )
+        }
+    }
+
     fn scan(&self) {
         self.scan_btn.set_enabled(false);
         self.set_status("Scanning the network…");
@@ -400,7 +419,7 @@ impl App {
                 Msg::Status(s) => self.set_status(&s),
                 Msg::Error(e) => {
                     self.set_status(&e);
-                    nwg::modal_error_message(&self.window, "HikView", &e);
+                    self.message_box(&e, "HikView", MB_OK | MB_ICONERROR);
                 }
                 Msg::NeedHevc(r) => self.offer_h264(r),
             }
@@ -474,21 +493,20 @@ impl App {
 
     fn offer_h264(&self, r: Req) {
         let which = if r.sub { "sub stream" } else { "HD stream" };
-        let p = nwg::MessageParams {
-            title: "HikView: H.265 not supported on this PC",
-            content: &format!(
-                "{} sends H.265 video, and this PC has no H.265 decoder.\n\n\
-                 Yes: switch this camera's {which} to H.264 on the device (recommended: plays everywhere, lightest on the PC).\n\n\
-                 No: open the Microsoft Store page for \"HEVC Video Extensions\" instead.\n\n\
-                 (Putting ffplay.exe next to hikview.exe also works.)",
-                r.title
-            ),
-            buttons: nwg::MessageButtons::YesNoCancel,
-            icons: nwg::MessageIcons::Question,
-        };
-        match nwg::modal_message(&self.window, &p) {
-            nwg::MessageChoice::Yes => self.start(r, true),
-            nwg::MessageChoice::No => {
+        let text = format!(
+            "{} sends H.265 video, and this PC has no H.265 decoder.\n\n\
+             Yes: switch this camera's {which} to H.264 on the device (recommended: plays everywhere, lightest on the PC).\n\n\
+             No: open the Microsoft Store page for \"HEVC Video Extensions\" instead.\n\n\
+             (Putting ffplay.exe next to hikview.exe also works.)",
+            r.title
+        );
+        match self.message_box(
+            &text,
+            "HikView: H.265 not supported on this PC",
+            MB_YESNOCANCEL | MB_ICONQUESTION,
+        ) {
+            IDYES => self.start(r, true),
+            IDNO => {
                 let _ = std::process::Command::new("explorer.exe")
                     .arg(HEVC_STORE)
                     .spawn();
