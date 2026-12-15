@@ -648,7 +648,7 @@ mod tests {
 
             let mut ts = 0i64;
             let mut decoded = 0u32;
-            for nal in crate::player::split_annexb(include_bytes!("../testdata/320x240.h265")) {
+            for nal in crate::depack::annex_b_units(include_bytes!("../testdata/320x240.h265")) {
                 let buf = MFCreateMemoryBuffer(nal.len() as u32).unwrap();
                 let mut p = std::ptr::null_mut();
                 buf.Lock(&mut p, None, None).unwrap();

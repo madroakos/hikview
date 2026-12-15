@@ -5,6 +5,32 @@ use aes::cipher::{BlockCipherDecrypt, KeyInit};
 use md5::{Digest, Md5};
 use std::time::{Duration, Instant};
 
+/// Splits an Annex-B stream into NAL units, each keeping its start code.
+pub fn annex_b_units(mut data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    fn start_code(data: &[u8]) -> Option<usize> {
+        let pos = data.windows(3).position(|bytes| bytes == [0, 0, 1])?;
+        Some(if pos > 0 && data[pos - 1] == 0 {
+            pos - 1
+        } else {
+            pos
+        })
+    }
+
+    data = start_code(data).map_or(&[], |pos| &data[pos..]);
+    std::iter::from_fn(move || {
+        if data.is_empty() {
+            return None;
+        }
+        let end = data
+            .get(3..)
+            .and_then(start_code)
+            .map_or(data.len(), |pos| pos + 3);
+        let (nal, rest) = data.split_at(end);
+        data = rest;
+        Some(nal)
+    })
+}
+
 /// Bytes of each NAL that are encrypted (cap).
 const ENC_MAX: usize = 4096;
 

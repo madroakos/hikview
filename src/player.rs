@@ -3,6 +3,7 @@
 use crate::aac::Aac;
 use crate::audio::Audio;
 use crate::depack::{self, Depack};
+use crate::lav::LavVideo;
 use crate::net::{self, Login, Rtsp};
 use crate::settings;
 use crate::video::{self, Video};
@@ -16,7 +17,7 @@ use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::JobObjects::*;
 use windows::Win32::System::Threading::GetCurrentProcess;
 
-/// H.265 with neither Windows' HEVC decoder nor ffplay: the GUI offers fixes.
+/// H.265 with no usable playback backend: the GUI offers fixes.
 pub const ERR_NO_HEVC: &str = "This camera sends H.265, which this PC can't decode.";
 
 #[derive(Clone)]
@@ -80,13 +81,25 @@ fn com_init() {
 // ───────────────────────────── output: native window or ffplay ─────────────────────────────
 
 enum Sink {
-    Native(HWND, Video),
+    Native(HWND, WindowDecoder),
     Ffplay(Child),
+}
+
+enum WindowDecoder {
+    MediaFoundation(Video),
+    Lav(LavVideo),
 }
 
 impl Sink {
     fn alive(&mut self) -> bool {
         match self {
+            Sink::Native(h, WindowDecoder::Lav(v)) => {
+                let alive = video::pump(*h);
+                if alive {
+                    v.resize(*h);
+                }
+                alive
+            }
             Sink::Native(h, _) => video::pump(*h),
             Sink::Ffplay(c) => matches!(c.try_wait(), Ok(None)),
         }
@@ -94,7 +107,8 @@ impl Sink {
 
     fn video(&mut self, data: &[u8]) -> Result<(), String> {
         match self {
-            Sink::Native(_, v) => v.decode(data),
+            Sink::Native(_, WindowDecoder::MediaFoundation(v)) => v.decode(data),
+            Sink::Native(_, WindowDecoder::Lav(v)) => v.decode(data),
             Sink::Ffplay(c) => c
                 .stdin
                 .as_mut()
@@ -211,18 +225,50 @@ fn open_sink(
     pos: Option<RECT>,
 ) -> Result<Sink, String> {
     let why = if video::find_decoder(h265).is_none() {
-        "no Windows decoder installed".to_string()
+        "no Media Foundation decoder available".to_string()
     } else {
         let hwnd = video::create_window(title, size.0, size.1, on_top, pos)?;
         match Video::new(hwnd, h265) {
-            Ok(v) => return Ok(Sink::Native(hwnd, v)),
+            Ok(v) => return Ok(Sink::Native(hwnd, WindowDecoder::MediaFoundation(v))),
             Err(e) => {
                 video::close_window(hwnd);
                 e
             }
         }
     };
-    fallback(h265, title, on_top, size, pos, &why)
+    fallback_from_media_foundation(h265, title, size, on_top, pos, &why)
+}
+
+fn fallback_from_media_foundation(
+    h265: bool,
+    title: &str,
+    size: (i32, i32),
+    on_top: bool,
+    pos: Option<RECT>,
+    why: &str,
+) -> Result<Sink, String> {
+    if h265 {
+        match video::create_window(title, size.0, size.1, on_top, pos) {
+            Ok(hwnd) => match LavVideo::new(hwnd) {
+                Ok(v) => {
+                    log(&format!(
+                        "{title}: using LAV Video Decoder (DirectShow, {why})"
+                    ));
+                    return Ok(Sink::Native(hwnd, WindowDecoder::Lav(v)));
+                }
+                Err(e) => {
+                    video::close_window(hwnd);
+                    log(&format!("{title}: LAV Video Decoder unavailable ({e})"));
+                }
+            },
+            Err(e) => {
+                log(&format!(
+                    "{title}: could not open the DirectShow window ({e})"
+                ));
+            }
+        }
+    }
+    fallback(h265, title, on_top, size, pos, why)
 }
 
 // ───────────────────────────── a camera session ─────────────────────────────
@@ -411,6 +457,9 @@ fn session(
     if out.as_ref().is_some_and(|(_, c)| *c != h265) {
         *out = None; // codec changed on the device: new decoder/window
     }
+    if let Some((Sink::Native(_, WindowDecoder::Lav(v)), _)) = out {
+        v.reset_stream();
+    }
     if out.is_none() {
         let size = if r.sub { (800, 450) } else { (1280, 720) };
         *out = Some((
@@ -433,7 +482,6 @@ fn session(
         .ok(); // short, so the window stays responsive
     let (mut last_data, mut last_ping, mut last_rect) =
         (Instant::now(), Instant::now(), Instant::now());
-    let mut switched = false;
 
     let result = loop {
         if !sink.alive() {
@@ -477,13 +525,19 @@ fn session(
                         if !sink.alive() {
                             break; // the user closed ffplay between checks
                         }
-                        // GPU path failed mid-stream: hand over to ffplay once
-                        if switched || !matches!(sink, Sink::Native(..)) {
-                            return Err(fatal(e));
-                        }
-                        switched = true;
                         let size = if r.sub { (800, 450) } else { (1280, 720) };
-                        *sink = fallback(h265, &shown, r.on_top, size, *rect, &e).map_err(fatal)?;
+                        *sink = match sink {
+                            Sink::Native(_, WindowDecoder::MediaFoundation(_)) => {
+                                fallback_from_media_foundation(
+                                    h265, &shown, size, r.on_top, *rect, &e,
+                                )
+                            }
+                            Sink::Native(_, WindowDecoder::Lav(_)) => {
+                                fallback(h265, &shown, r.on_top, size, *rect, &e)
+                            }
+                            Sink::Ffplay(_) => return Err(fatal(e)),
+                        }
+                        .map_err(fatal)?;
                     }
                 }
                 2 => {
@@ -556,7 +610,7 @@ fn session(
     if !dp.calibrated() {
         log(&format!("  first NALs:\n  {}", dp.trace.join("\n  ")));
     }
-    if let Sink::Native(_, v) = sink {
+    if let Sink::Native(_, WindowDecoder::MediaFoundation(v)) = sink {
         log(&format!(
             "{}: {} frames shown on the GPU so far",
             r.title, v.frames
@@ -573,7 +627,7 @@ pub fn play_file(path: &str) -> Result<String, String> {
     let h265 = path.ends_with(".h265") || path.ends_with(".hevc");
     let mut sink = open_sink(h265, "HikView test", (800, 450), false, None)?;
     let mut nals = 0;
-    for nal in split_annexb(&data) {
+    for nal in depack::annex_b_units(&data) {
         if !sink.alive() {
             break;
         }
@@ -581,32 +635,21 @@ pub fn play_file(path: &str) -> Result<String, String> {
         nals += 1;
         std::thread::sleep(Duration::from_millis(8));
     }
+    if let Sink::Native(_, WindowDecoder::Lav(v)) = &sink {
+        v.finish()?;
+    }
     std::thread::sleep(Duration::from_millis(500));
     sink.alive();
     Ok(match &sink {
-        Sink::Native(_, v) => format!(
+        Sink::Native(_, WindowDecoder::MediaFoundation(v)) => format!(
             "native GPU path: {nals} NAL units fed, {} frames shown",
             v.frames
         ),
+        Sink::Native(_, WindowDecoder::Lav(_)) => {
+            format!("LAV Video Decoder (DirectShow): {nals} NAL units fed")
+        }
         Sink::Ffplay(_) => format!("ffplay fallback: {nals} NAL units fed"),
     })
-}
-
-/// Splits an Annex-B byte stream into NAL units, each keeping its start code.
-pub fn split_annexb(d: &[u8]) -> Vec<&[u8]> {
-    let starts: Vec<usize> = (0..d.len().saturating_sub(3))
-        .filter(|&i| {
-            d[i] == 0
-                && d[i + 1] == 0
-                && (d[i + 2] == 1 || (d[i + 2] == 0 && d.get(i + 3) == Some(&1)))
-        })
-        .filter(|&i| i == 0 || d[i - 1] != 0)
-        .collect();
-    starts
-        .iter()
-        .enumerate()
-        .map(|(k, &s)| &d[s..starts.get(k + 1).copied().unwrap_or(d.len())])
-        .collect()
 }
 
 #[cfg(test)]
@@ -614,7 +657,7 @@ mod tests {
     #[test]
     fn split_annexb_keeps_start_codes() {
         let d = [0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 2, 0, 0, 0, 1, 0x65, 3];
-        let n = super::split_annexb(&d);
+        let n: Vec<_> = crate::depack::annex_b_units(&d).collect();
         assert_eq!(n, vec![&d[0..6], &d[6..11], &d[11..]]);
     }
 }
