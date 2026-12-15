@@ -1,6 +1,7 @@
 //! Camera output on Windows: a Media Foundation + D3D11 window, or ffplay after a GPU failure.
 
 use super::video::{self, Video};
+use crate::depack::Packet;
 use crate::player::{Rect, log};
 use std::io::Write;
 use std::os::windows::process::CommandExt;
@@ -86,39 +87,33 @@ impl Sink {
         }
     }
 
-    pub fn video(&mut self, annexb: &[u8], _at: crate::depack::Packet) -> Result<(), String> {
+    pub fn video(&mut self, annexb: &[u8], _at: Packet) -> Result<(), String> {
         if annexb.is_empty() {
             return Ok(());
         }
-        let (native, res) = match &mut self.out {
-            Output::Native(_, v) => (true, v.decode(annexb)),
-            Output::Ffplay(c) => (
-                false,
-                c.stdin
-                    .as_mut()
-                    .unwrap()
-                    .write_all(annexb)
-                    .map_err(|_| "player closed".to_string()),
-            ),
-        };
-        if res.is_ok() {
-            return Ok(());
+        match &mut self.out {
+            Output::Native(_, v) => {
+                let Err(why) = v.decode(annexb) else {
+                    return Ok(());
+                };
+                if self.alive() {
+                    *self = fallback(
+                        self.h265,
+                        &self.title,
+                        self.on_top,
+                        self.size,
+                        self.pos,
+                        &why,
+                    )?;
+                }
+            }
+            Output::Ffplay(c) => {
+                let fed = c.stdin.as_mut().unwrap().write_all(annexb);
+                if fed.is_err() && self.alive() {
+                    return Err("player closed".into());
+                }
+            }
         }
-        if !self.alive() {
-            return Ok(());
-        }
-        if !native {
-            return res;
-        }
-        let why = res.unwrap_err();
-        *self = fallback(
-            self.h265,
-            &self.title,
-            self.on_top,
-            self.size,
-            self.pos,
-            &why,
-        )?;
         Ok(())
     }
 

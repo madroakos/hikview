@@ -29,22 +29,15 @@ const MAX_FAILURES: u32 = 5;
 const HEALTHY: u32 = 50;
 
 /// Apple: "This object allows you to safely enqueue sample buffers from a background thread."
-pub struct Renderer(Retained<AVSampleBufferVideoRenderer>);
+pub struct Renderer(pub(super) Retained<AVSampleBufferVideoRenderer>);
 
 // SAFETY: that sentence is the reason a session thread may keep and use this renderer.
 unsafe impl Send for Renderer {}
 
-impl Renderer {
-    pub(super) fn new(renderer: Retained<AVSampleBufferVideoRenderer>) -> Renderer {
-        Renderer(renderer)
-    }
-}
-
 pub struct Video {
     renderer: Renderer,
     h265: bool,
-    format: Option<CFRetained<CMFormatDescription>>,
-    params: Option<Rc<Params>>,
+    format: Option<(Rc<Params>, CFRetained<CMFormatDescription>)>,
     enqueued: u64,
     failures: u32,
     since_flush: u32,
@@ -56,7 +49,6 @@ impl Video {
             renderer,
             h265,
             format: None,
-            params: None,
             enqueued: 0,
             failures: 0,
             since_flush: 0,
@@ -92,8 +84,7 @@ impl Video {
                 return Ok(false);
             }
         }
-        self.ensure_format(&frame.params)?;
-        let format = self.format.as_ref().expect("a format was built");
+        let format = self.ensure_format(&frame.params)?;
         let sample = make_sample(frame, format)?;
         // SAFETY: the renderer is built to accept enqueues from this thread.
         unsafe { AVQueuedSampleBufferRendering::enqueueSampleBuffer(&*self.renderer.0, &sample) };
@@ -129,30 +120,26 @@ impl Video {
         }
     }
 
-    fn ensure_format(&mut self, params: &Rc<Params>) -> Result<(), String> {
-        let unchanged = self
-            .params
+    fn ensure_format(&mut self, params: &Rc<Params>) -> Result<&CMFormatDescription, String> {
+        if !self
+            .format
             .as_ref()
-            .is_some_and(|old| Rc::ptr_eq(old, params) || params_equal(old, params));
-        if !unchanged {
-            self.format = Some(make_format(self.h265, params)?);
+            .is_some_and(|(old, _)| Rc::ptr_eq(old, params))
+        {
+            self.format = Some((Rc::clone(params), make_format(self.h265, params)?));
         }
-        self.params = Some(Rc::clone(params));
-        Ok(())
+        Ok(&*self.format.as_ref().unwrap().1)
     }
-}
-
-fn params_equal(a: &Params, b: &Params) -> bool {
-    a.vps == b.vps && a.sps == b.sps && a.pps == b.pps
 }
 
 fn make_format(h265: bool, params: &Params) -> Result<CFRetained<CMFormatDescription>, String> {
-    let mut sets: Vec<&[u8]> = Vec::new();
-    if h265 {
-        sets.extend(params.vps.iter().map(Vec::as_slice));
-    }
-    sets.extend(params.sps.iter().map(Vec::as_slice));
-    sets.extend(params.pps.iter().map(Vec::as_slice));
+    let sets: Vec<&[u8]> = params
+        .vps
+        .iter()
+        .chain(params.sps.iter())
+        .chain(params.pps.iter())
+        .map(Vec::as_slice)
+        .collect();
     let pointers: Vec<NonNull<u8>> = sets
         .iter()
         .map(|set| NonNull::new(set.as_ptr() as *mut u8).unwrap())

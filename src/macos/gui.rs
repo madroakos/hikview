@@ -51,6 +51,14 @@ enum Msg {
     SessionEnded,
 }
 
+/// `Stopping`: AppKit waits for the camera sessions to end. `Stopped`: it may quit.
+#[derive(PartialEq)]
+enum Lifecycle {
+    Running,
+    Stopping,
+    Stopped,
+}
+
 struct LoginSheet {
     ip: String,
     window: Retained<NSWindow>,
@@ -72,14 +80,11 @@ struct State {
     alerts: VecDeque<String>,
     active_alert: Option<Retained<NSAlert>>,
     sessions: u32,
-    terminating: bool,
-    termination_replied: bool,
-    main_closed: bool,
+    life: Lifecycle,
     scanned_once: bool,
 }
 
 struct Ivars {
-    mtm: MainThreadMarker,
     window: Retained<NSWindow>,
     devices_table: Retained<NSTableView>,
     cameras_table: Retained<NSTableView>,
@@ -105,27 +110,22 @@ fn with_controller(f: impl FnOnce(&Controller)) {
     }
 }
 
-fn zero_rect() -> NSRect {
-    NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0))
-}
-
-fn button(mtm: MainThreadMarker, title: &str, switch: bool) -> Retained<NSButton> {
+fn button(mtm: MainThreadMarker, title: &str) -> Retained<NSButton> {
     let button = NSButton::new(mtm);
     button.setTitle(&NSString::from_str(title));
-    button.setButtonType(if switch {
-        NSButtonType::Switch
-    } else {
-        NSButtonType::MomentaryPushIn
-    });
+    button.setButtonType(NSButtonType::MomentaryPushIn);
     button
 }
 
-fn set_checked(check: &NSButton, on: bool) {
+fn checkbox(mtm: MainThreadMarker, title: &str, on: bool) -> Retained<NSButton> {
+    let check = button(mtm, title);
+    check.setButtonType(NSButtonType::Switch);
     check.setState(if on {
         NSControlStateValueOn
     } else {
         NSControlStateValueOff
     });
+    check
 }
 
 fn label(mtm: MainThreadMarker, text: &str) -> Retained<NSTextField> {
@@ -251,7 +251,7 @@ impl Controller {
         stack.addArrangedSubview(&devices_label);
         add_wide(&stack, &devices_scroll);
 
-        let scan_btn = button(mtm, "Scan", false);
+        let scan_btn = button(mtm, "Scan");
         let ip_field = text_field(mtm, Some("Device IP"));
         if let Some(cell) = ip_field.cell() {
             cell.setSendsActionOnEndEditing(false);
@@ -265,7 +265,7 @@ impl Controller {
             NSLayoutPriorityDefaultHigh,
             NSLayoutConstraintOrientation::Horizontal,
         );
-        let connect_btn = button(mtm, "Connect…", false);
+        let connect_btn = button(mtm, "Connect…");
         connect_btn.setContentHuggingPriority_forOrientation(
             NSLayoutPriorityDefaultHigh,
             NSLayoutConstraintOrientation::Horizontal,
@@ -305,14 +305,12 @@ impl Controller {
                 .constraintEqualToAnchor(&cameras_scroll.heightAnchor()),
         );
 
-        let hd_check = button(mtm, "HD (main stream)", true);
-        set_checked(&hd_check, settings::flag("hd", true));
-        let on_top_check = button(mtm, "Always on top", true);
-        set_checked(&on_top_check, settings::flag("on_top", false));
-        let play_btn = button(mtm, "Play", false);
+        let hd_check = checkbox(mtm, "HD (main stream)", settings::flag("hd", true));
+        let on_top_check = checkbox(mtm, "Always on top", settings::flag("on_top", false));
+        let play_btn = button(mtm, "Play");
         play_btn.setKeyEquivalent(&NSString::from_str("\r"));
         play_btn.setKeyEquivalentModifierMask(NSEventModifierFlags::empty());
-        let play_audio_btn = button(mtm, "Play with audio", false);
+        let play_audio_btn = button(mtm, "Play with audio");
 
         let play_row = row_stack(mtm);
         play_row.addView_inGravity(&hd_check, NSStackViewGravity::Leading);
@@ -336,7 +334,6 @@ impl Controller {
         let _ = window.setFrameAutosaveName(&autosave);
 
         let ivars = Ivars {
-            mtm,
             window,
             devices_table,
             cameras_table,
@@ -359,9 +356,7 @@ impl Controller {
                 alerts: VecDeque::new(),
                 active_alert: None,
                 sessions: 0,
-                terminating: false,
-                termination_replied: false,
-                main_closed: false,
+                life: Lifecycle::Running,
                 scanned_once: false,
             }),
         };
@@ -378,34 +373,29 @@ impl Controller {
         let table_delegate: &ProtocolObject<dyn NSTableViewDelegate> =
             ProtocolObject::from_ref(self);
         let window_delegate: &ProtocolObject<dyn NSWindowDelegate> = ProtocolObject::from_ref(self);
+        let ivars = self.ivars();
         unsafe {
-            self.ivars().window.setDelegate(Some(window_delegate));
+            ivars.window.setDelegate(Some(window_delegate));
 
-            self.ivars().scan_btn.setTarget(Some(target));
-            self.ivars().scan_btn.setAction(Some(sel!(scan:)));
-            self.ivars().connect_btn.setTarget(Some(target));
-            self.ivars().connect_btn.setAction(Some(sel!(connect:)));
+            ivars.scan_btn.setTarget(Some(target));
+            ivars.scan_btn.setAction(Some(sel!(scan:)));
+            ivars.connect_btn.setTarget(Some(target));
+            ivars.connect_btn.setAction(Some(sel!(connect:)));
             // Return in the IP field connects; without an action it would press Play.
-            self.ivars().ip_field.setTarget(Some(target));
-            self.ivars().ip_field.setAction(Some(sel!(connect:)));
-            self.ivars().play_btn.setTarget(Some(target));
-            self.ivars().play_btn.setAction(Some(sel!(play:)));
-            self.ivars().play_audio_btn.setTarget(Some(target));
-            self.ivars()
-                .play_audio_btn
-                .setAction(Some(sel!(play_audio:)));
-            self.ivars().hd_check.setTarget(Some(target));
-            self.ivars()
-                .hd_check
-                .setAction(Some(sel!(options_changed:)));
-            self.ivars().on_top_check.setTarget(Some(target));
-            self.ivars()
-                .on_top_check
-                .setAction(Some(sel!(options_changed:)));
+            ivars.ip_field.setTarget(Some(target));
+            ivars.ip_field.setAction(Some(sel!(connect:)));
+            ivars.play_btn.setTarget(Some(target));
+            ivars.play_btn.setAction(Some(sel!(play:)));
+            ivars.play_audio_btn.setTarget(Some(target));
+            ivars.play_audio_btn.setAction(Some(sel!(play_audio:)));
+            ivars.hd_check.setTarget(Some(target));
+            ivars.hd_check.setAction(Some(sel!(options_changed:)));
+            ivars.on_top_check.setTarget(Some(target));
+            ivars.on_top_check.setAction(Some(sel!(options_changed:)));
 
             for (table, double_action) in [
-                (&self.ivars().devices_table, sel!(connect:)),
-                (&self.ivars().cameras_table, sel!(play:)),
+                (&ivars.devices_table, sel!(connect:)),
+                (&ivars.cameras_table, sel!(play:)),
             ] {
                 table.setDataSource(Some(table_source));
                 table.setDelegate(Some(table_delegate));
@@ -477,32 +467,31 @@ impl Controller {
     }
 
     fn handle(&self, msg: Msg) {
+        let ivars = self.ivars();
         match msg {
             Msg::Devices(list) => {
-                self.ivars().scan_btn.setEnabled(true);
+                ivars.scan_btn.setEnabled(true);
                 let status = {
-                    let mut state = self.ivars().state.borrow_mut();
+                    let mut state = ivars.state.borrow_mut();
                     state.devices = list.clone();
                     state.session.is_none().then(|| match list.len() {
                         0 => NO_DEVICES.to_string(),
                         n => format!("Found {n} device(s). Select one and click Connect."),
                     })
                 };
-                let none = NSIndexSet::indexSet();
-                self.ivars()
-                    .devices_table
-                    .selectRowIndexes_byExtendingSelection(&none, false);
-                self.ivars().devices_table.reloadData();
+                // SAFETY: a nil sender is allowed.
+                unsafe { ivars.devices_table.deselectAll(None) };
+                ivars.devices_table.reloadData();
                 if let Some(status) = status {
                     self.set_status(&status);
                 }
-                if list.len() == 1 && self.ivars().ip_field.stringValue().is_empty() {
-                    self.ivars()
+                if list.len() == 1 && ivars.ip_field.stringValue().is_empty() {
+                    ivars
                         .ip_field
                         .setStringValue(&NSString::from_str(&list[0].ip));
                 }
             }
-            Msg::Cameras { attempt, .. } if attempt != self.ivars().state.borrow().attempt => {}
+            Msg::Cameras { attempt, .. } if attempt != ivars.state.borrow().attempt => {}
             Msg::Cameras {
                 ip,
                 login,
@@ -510,7 +499,7 @@ impl Controller {
                 res,
                 ..
             } => {
-                self.ivars().connect_btn.setEnabled(true);
+                ivars.connect_btn.setEnabled(true);
                 match res {
                     Ok(cams) => {
                         let status = match store::store(&ip, &login, save) {
@@ -521,19 +510,17 @@ impl Controller {
                             ),
                         };
                         {
-                            let mut state = self.ivars().state.borrow_mut();
+                            let mut state = ivars.state.borrow_mut();
                             state.cameras = cams.clone();
                             state.session = Some((ip.clone(), login));
                         }
                         self.set_status(&status);
-                        let none = NSIndexSet::indexSet();
-                        self.ivars()
-                            .cameras_table
-                            .selectRowIndexes_byExtendingSelection(&none, false);
-                        self.ivars().cameras_table.reloadData();
+                        // SAFETY: a nil sender is allowed.
+                        unsafe { ivars.cameras_table.deselectAll(None) };
+                        ivars.cameras_table.reloadData();
                         if !cams.is_empty() {
                             let first = NSIndexSet::indexSetWithIndex(0);
-                            self.ivars()
+                            ivars
                                 .cameras_table
                                 .selectRowIndexes_byExtendingSelection(&first, false);
                         }
@@ -553,19 +540,13 @@ impl Controller {
                 self.queue_alert(e);
             }
             Msg::SessionEnded => {
-                let reply = {
-                    let mut state = self.ivars().state.borrow_mut();
-                    state.sessions = state.sessions.saturating_sub(1);
-                    if state.terminating && state.sessions == 0 && !state.termination_replied {
-                        state.termination_replied = true;
-                        true
-                    } else {
-                        false
-                    }
+                let left = {
+                    let mut state = ivars.state.borrow_mut();
+                    state.sessions -= 1;
+                    state.sessions
                 };
-                if reply {
-                    NSApplication::sharedApplication(self.ivars().mtm)
-                        .replyToApplicationShouldTerminate(true);
+                if left == 0 {
+                    self.end_stopping();
                 }
             }
         }
@@ -630,8 +611,7 @@ impl Controller {
         }
         let next = {
             let mut state = self.ivars().state.borrow_mut();
-            if state.terminating
-                || state.main_closed
+            if state.life != Lifecycle::Running
                 || state.active_alert.is_some()
                 || state.login.is_some()
             {
@@ -660,7 +640,7 @@ impl Controller {
     }
 
     fn show_alert(&self, message: String) {
-        let mtm = self.ivars().mtm;
+        let mtm = self.mtm();
         let alert = NSAlert::new(mtm);
         alert.setMessageText(&NSString::from_str("HikView"));
         alert.setInformativeText(&NSString::from_str(&message));
@@ -715,7 +695,7 @@ impl Controller {
     }
 
     fn build_login_sheet(&self, ip: &str) -> LoginSheet {
-        let mtm = self.ivars().mtm;
+        let mtm = self.mtm();
         let (initial, save_on) = match store::load(ip) {
             Some(login) => (login, true),
             None => (
@@ -744,11 +724,7 @@ impl Controller {
 
         let user = text_field(mtm, None);
         user.setStringValue(&NSString::from_str(&initial.user));
-        let pass = NSSecureTextField::initWithFrame(NSSecureTextField::alloc(mtm), zero_rect());
-        pass.setBezeled(true);
-        pass.setDrawsBackground(true);
-        pass.setEditable(true);
-        pass.setSelectable(true);
+        let pass = NSSecureTextField::new(mtm);
         pass.setStringValue(&NSString::from_str(&initial.pass));
         let code = text_field(mtm, Some("only if the stream is encrypted"));
         code.setStringValue(&NSString::from_str(&initial.code));
@@ -757,14 +733,13 @@ impl Controller {
         self.add_login_row(&stack, mtm, "Password", &pass);
         self.add_login_row(&stack, mtm, "Verification code", &code);
 
-        let save = button(mtm, "Save login in Keychain", true);
-        set_checked(&save, save_on);
+        let save = checkbox(mtm, "Save login in Keychain", save_on);
         self.add_login_row(&stack, mtm, "", &save);
 
-        let cancel = button(mtm, "Cancel", false);
+        let cancel = button(mtm, "Cancel");
         cancel.setKeyEquivalent(&NSString::from_str("\u{1b}"));
         cancel.setKeyEquivalentModifierMask(NSEventModifierFlags::empty());
-        let connect = button(mtm, "Connect", false);
+        let connect = button(mtm, "Connect");
         connect.setKeyEquivalent(&NSString::from_str("\r"));
         connect.setKeyEquivalentModifierMask(NSEventModifierFlags::empty());
 
@@ -869,19 +844,15 @@ impl Controller {
     }
 
     fn play(&self, audio: bool) {
-        let session = self.ivars().state.borrow().session.clone();
+        let ivars = self.ivars();
+        let session = ivars.state.borrow().session.clone();
         let Some((ip, login)) = session else {
             self.set_status("Connect to a device first.");
             return;
         };
-        let row = self.ivars().cameras_table.selectedRow();
+        let row = ivars.cameras_table.selectedRow();
         let cam = if row >= 0 {
-            self.ivars()
-                .state
-                .borrow()
-                .cameras
-                .get(row as usize)
-                .cloned()
+            ivars.state.borrow().cameras.get(row as usize).cloned()
         } else {
             None
         };
@@ -889,8 +860,8 @@ impl Controller {
             self.set_status("Select a camera first.");
             return;
         };
-        let hd = self.ivars().hd_check.state() == NSControlStateValueOn;
-        let on_top = self.ivars().on_top_check.state() == NSControlStateValueOn;
+        let hd = ivars.hd_check.state() == NSControlStateValueOn;
+        let on_top = ivars.on_top_check.state() == NSControlStateValueOn;
         let req = Req {
             title: format!("{} - {}", cam.name, ip),
             ip,
@@ -920,38 +891,31 @@ impl Controller {
         });
     }
 
-    fn termination_timeout(&self) {
-        let reply = {
-            let mut state = self.ivars().state.borrow_mut();
-            if state.terminating && !state.termination_replied {
-                state.termination_replied = true;
-                true
-            } else {
-                false
-            }
-        };
-        if reply {
-            NSApplication::sharedApplication(self.ivars().mtm)
-                .replyToApplicationShouldTerminate(true);
+    /// Lets AppKit quit, once: after the last session ended or after 2 s, whichever comes first.
+    fn end_stopping(&self) {
+        let mut state = self.ivars().state.borrow_mut();
+        if state.life != Lifecycle::Stopping {
+            return;
         }
+        state.life = Lifecycle::Stopped;
+        drop(state);
+        NSApplication::sharedApplication(self.mtm()).replyToApplicationShouldTerminate(true);
     }
 
     fn should_terminate(&self) -> NSApplicationTerminateReply {
         let mut state = self.ivars().state.borrow_mut();
-        if state.terminating {
+        if state.life == Lifecycle::Stopping {
             return NSApplicationTerminateReply::TerminateLater;
         }
         if state.sessions == 0 {
-            state.main_closed = true;
+            state.life = Lifecycle::Stopped;
             return NSApplicationTerminateReply::TerminateNow;
         }
-        state.terminating = true;
-        state.main_closed = true;
+        state.life = Lifecycle::Stopping;
         drop(state);
         window::close_all();
         if let Ok(when) = DispatchTime::try_from(Duration::from_secs(2)) {
-            let _ = DispatchQueue::main()
-                .after(when, || with_controller(Controller::termination_timeout));
+            let _ = DispatchQueue::main().after(when, || with_controller(Controller::end_stopping));
         }
         NSApplicationTerminateReply::TerminateLater
     }
@@ -964,7 +928,7 @@ impl Controller {
     ) -> Option<Retained<NSView>> {
         let column = column?;
         let text = self.table_text(table, row, column)?;
-        let mtm = self.ivars().mtm;
+        let mtm = self.mtm();
         let cell = NSTableCellView::new(mtm);
         let field = NSTextField::labelWithString(&NSString::from_str(&text), mtm);
         field.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
@@ -1046,17 +1010,9 @@ define_class!(
     unsafe impl NSWindowDelegate for Controller {
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _notification: &NSNotification) {
-            let ignore = {
-                let mut state = self.ivars().state.borrow_mut();
-                if state.main_closed || state.terminating {
-                    true
-                } else {
-                    state.main_closed = true;
-                    false
-                }
-            };
-            if !ignore {
-                NSApplication::sharedApplication(self.ivars().mtm).terminate(None);
+            let running = self.ivars().state.borrow().life == Lifecycle::Running;
+            if running {
+                NSApplication::sharedApplication(self.mtm()).terminate(None);
             }
         }
     }
@@ -1091,26 +1047,25 @@ define_class!(
 
         #[unsafe(method(tableViewSelectionDidChange:))]
         fn table_selection_changed(&self, notification: &NSNotification) {
+            let ivars = self.ivars();
             let is_devices = notification.object().is_some_and(|object| {
                 object
                     .downcast_ref::<NSTableView>()
-                    .is_some_and(|table| std::ptr::eq(table, &*self.ivars().devices_table))
+                    .is_some_and(|table| std::ptr::eq(table, &*ivars.devices_table))
             });
             if !is_devices {
                 return;
             }
-            let row = self.ivars().devices_table.selectedRow();
+            let row = ivars.devices_table.selectedRow();
             if row < 0 {
                 return;
             }
             let ip = {
-                let state = self.ivars().state.borrow();
+                let state = ivars.state.borrow();
                 state.devices.get(row as usize).map(|d| d.ip.clone())
             };
             if let Some(ip) = ip {
-                self.ivars()
-                    .ip_field
-                    .setStringValue(&NSString::from_str(&ip));
+                ivars.ip_field.setStringValue(&NSString::from_str(&ip));
             }
         }
     }
@@ -1153,124 +1108,79 @@ define_class!(
     }
 );
 
-fn menu_item(
-    mtm: MainThreadMarker,
-    title: &str,
-    action: Option<Sel>,
-    key: &str,
-    modifiers: NSEventModifierFlags,
-) -> Retained<NSMenuItem> {
-    let item = unsafe {
-        NSMenuItem::initWithTitle_action_keyEquivalent(
-            NSMenuItem::alloc(mtm),
-            &NSString::from_str(title),
-            action,
-            &NSString::from_str(key),
-        )
-    };
-    if modifiers != NSEventModifierFlags::empty() {
-        item.setKeyEquivalentModifierMask(modifiers);
+/// A menu row: title, action, shortcut key and its modifiers.
+enum Row {
+    Item(&'static str, Sel, &'static str, NSEventModifierFlags),
+    Separator,
+}
+
+fn submenu(mtm: MainThreadMarker, rows: &[Row]) -> Retained<NSMenuItem> {
+    let menu = NSMenu::new(mtm);
+    for row in rows {
+        let item = match *row {
+            Row::Separator => NSMenuItem::separatorItem(mtm),
+            Row::Item(title, action, key, modifiers) => {
+                // SAFETY: the actions are AppKit's own, sent to whichever responder has them.
+                let item = unsafe {
+                    NSMenuItem::initWithTitle_action_keyEquivalent(
+                        NSMenuItem::alloc(mtm),
+                        &NSString::from_str(title),
+                        Some(action),
+                        &NSString::from_str(key),
+                    )
+                };
+                item.setKeyEquivalentModifierMask(modifiers);
+                item
+            }
+        };
+        menu.addItem(&item);
     }
+    let item = NSMenuItem::new(mtm);
+    item.setSubmenu(Some(&menu));
     item
 }
 
 fn build_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
+    use Row::{Item, Separator};
+    let none = NSEventModifierFlags::empty();
+    let cmd = NSEventModifierFlags::Command;
+    let shift_cmd = cmd | NSEventModifierFlags::Shift;
+    let opt_cmd = cmd | NSEventModifierFlags::Option;
+    let app = [
+        Item(
+            "About HikView",
+            sel!(orderFrontStandardAboutPanel:),
+            "",
+            none,
+        ),
+        Separator,
+        Item("Hide HikView", sel!(hide:), "h", cmd),
+        Item("Hide Others", sel!(hideOtherApplications:), "h", opt_cmd),
+        Item("Show All", sel!(unhideAllApplications:), "", none),
+        Separator,
+        Item("Quit HikView", sel!(terminate:), "q", cmd),
+    ];
+    let edit = [
+        Item("Undo", sel!(undo:), "z", cmd),
+        Item("Redo", sel!(redo:), "z", shift_cmd),
+        Separator,
+        Item("Cut", sel!(cut:), "x", cmd),
+        Item("Copy", sel!(copy:), "c", cmd),
+        Item("Paste", sel!(paste:), "v", cmd),
+        Item("Select All", sel!(selectAll:), "a", cmd),
+    ];
+    let window = [
+        Item("Minimize", sel!(performMiniaturize:), "m", cmd),
+        Item("Zoom", sel!(performZoom:), "", none),
+        Separator,
+        Item("Close", sel!(performClose:), "w", cmd),
+    ];
     let main = NSMenu::new(mtm);
-    let command = NSEventModifierFlags::Command;
-
-    let app_menu = NSMenu::new(mtm);
-    app_menu.addItem(&menu_item(
-        mtm,
-        "About HikView",
-        Some(sel!(orderFrontStandardAboutPanel:)),
-        "",
-        NSEventModifierFlags::empty(),
-    ));
-    app_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    app_menu.addItem(&menu_item(
-        mtm,
-        "Hide HikView",
-        Some(sel!(hide:)),
-        "h",
-        command,
-    ));
-    app_menu.addItem(&menu_item(
-        mtm,
-        "Hide Others",
-        Some(sel!(hideOtherApplications:)),
-        "h",
-        command | NSEventModifierFlags::Option,
-    ));
-    app_menu.addItem(&menu_item(
-        mtm,
-        "Show All",
-        Some(sel!(unhideAllApplications:)),
-        "",
-        NSEventModifierFlags::empty(),
-    ));
-    app_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    app_menu.addItem(&menu_item(
-        mtm,
-        "Quit HikView",
-        Some(sel!(terminate:)),
-        "q",
-        command,
-    ));
-    let app_item = menu_item(mtm, "HikView", None, "", NSEventModifierFlags::empty());
-    app_item.setSubmenu(Some(&app_menu));
-    main.addItem(&app_item);
-
-    let edit_menu = NSMenu::new(mtm);
-    edit_menu.addItem(&menu_item(mtm, "Undo", Some(sel!(undo:)), "z", command));
-    edit_menu.addItem(&menu_item(
-        mtm,
-        "Redo",
-        Some(sel!(redo:)),
-        "z",
-        command | NSEventModifierFlags::Shift,
-    ));
-    edit_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    edit_menu.addItem(&menu_item(mtm, "Cut", Some(sel!(cut:)), "x", command));
-    edit_menu.addItem(&menu_item(mtm, "Copy", Some(sel!(copy:)), "c", command));
-    edit_menu.addItem(&menu_item(mtm, "Paste", Some(sel!(paste:)), "v", command));
-    edit_menu.addItem(&menu_item(
-        mtm,
-        "Select All",
-        Some(sel!(selectAll:)),
-        "a",
-        command,
-    ));
-    let edit_item = menu_item(mtm, "Edit", None, "", NSEventModifierFlags::empty());
-    edit_item.setSubmenu(Some(&edit_menu));
-    main.addItem(&edit_item);
-
-    let window_menu = NSMenu::new(mtm);
-    window_menu.addItem(&menu_item(
-        mtm,
-        "Minimize",
-        Some(sel!(performMiniaturize:)),
-        "m",
-        command,
-    ));
-    window_menu.addItem(&menu_item(
-        mtm,
-        "Zoom",
-        Some(sel!(performZoom:)),
-        "",
-        NSEventModifierFlags::empty(),
-    ));
-    window_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    window_menu.addItem(&menu_item(
-        mtm,
-        "Close",
-        Some(sel!(performClose:)),
-        "w",
-        command,
-    ));
-    let window_item = menu_item(mtm, "Window", None, "", NSEventModifierFlags::empty());
-    window_item.setSubmenu(Some(&window_menu));
-    main.addItem(&window_item);
-
+    for (title, rows) in [("HikView", &app[..]), ("Edit", &edit), ("Window", &window)] {
+        let item = submenu(mtm, rows);
+        item.setTitle(&NSString::from_str(title));
+        main.addItem(&item);
+    }
     main
 }
 

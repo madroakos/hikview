@@ -24,10 +24,6 @@ for tool in cargo rustc lipo codesign plutil sips iconutil ditto; do
 done
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-if [ -z "$version" ]; then
-	echo "error: could not read the version from Cargo.toml" >&2
-	exit 1
-fi
 
 case "$(uname -m)" in
 	arm64) host=aarch64-apple-darwin ;;
@@ -48,11 +44,6 @@ for target in "${targets[@]}"; do
 		exit 1
 	fi
 done
-
-if [ ! -f "$SOURCE_PNG" ]; then
-	echo "error: $SOURCE_PNG is missing" >&2
-	exit 1
-fi
 
 for target in "${targets[@]}"; do
 	echo "== cargo build --release --target $target"
@@ -81,13 +72,10 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 iconset="$work/AppIcon.iconset" # iconutil insists on this extension
 mkdir "$iconset"
-sips -z 16 16 "$SOURCE_PNG" --out "$iconset/icon_16x16.png" >/dev/null
-sips -z 32 32 "$SOURCE_PNG" --out "$iconset/icon_16x16@2x.png" >/dev/null
-sips -z 32 32 "$SOURCE_PNG" --out "$iconset/icon_32x32.png" >/dev/null
-sips -z 64 64 "$SOURCE_PNG" --out "$iconset/icon_32x32@2x.png" >/dev/null
-sips -z 128 128 "$SOURCE_PNG" --out "$iconset/icon_128x128.png" >/dev/null
-sips -z 256 256 "$SOURCE_PNG" --out "$iconset/icon_128x128@2x.png" >/dev/null
-sips -z 256 256 "$SOURCE_PNG" --out "$iconset/icon_256x256.png" >/dev/null
+for size in 16 32 128 256; do
+	sips -z "$size" "$size" "$SOURCE_PNG" --out "$iconset/icon_${size}x${size}.png" >/dev/null
+	[ "$size" = 256 ] || sips -z $((size * 2)) $((size * 2)) "$SOURCE_PNG" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+done
 iconutil -c icns "$iconset" -o "$APP/Contents/Resources/AppIcon.icns"
 
 codesign --force --sign - "$APP"

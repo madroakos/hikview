@@ -31,11 +31,13 @@ fn data(bytes: &[u8]) -> Option<CFRetained<CFData>> {
     unsafe { CFData::new(None, bytes.as_ptr(), bytes.len() as isize) }
 }
 
-fn error(status: i32) -> String {
+fn checked(status: i32) -> Result<(), String> {
+    if status == errSecSuccess {
+        return Ok(());
+    }
     // SAFETY: NULL is the documented value for the reserved argument; the string is ours to release.
     let text = unsafe { SecCopyErrorMessageString(status, std::ptr::null_mut()) };
-    text.map(|s| s.to_string())
-        .unwrap_or_else(|| format!("OSStatus {status}"))
+    Err(text.map_or_else(|| format!("OSStatus {status}"), |s| s.to_string()))
 }
 
 /// The saved login for `ip`, if any.
@@ -71,10 +73,10 @@ pub fn store(ip: &str, login: &Login, save: bool) -> Result<(), String> {
     if !save {
         // SAFETY: the query is a valid keychain query.
         let status = unsafe { SecItemDelete(query.as_opaque()) };
-        return if status == errSecSuccess || status == errSecItemNotFound {
+        return if status == errSecItemNotFound {
             Ok(())
         } else {
-            Err(error(status))
+            checked(status)
         };
     }
     let secret = encode(login);
@@ -88,11 +90,8 @@ pub fn store(ip: &str, login: &Login, save: bool) -> Result<(), String> {
     }
     // SAFETY: both dictionaries are valid keychain dictionaries.
     let status = unsafe { SecItemUpdate(query.as_opaque(), attributes.as_opaque()) };
-    if status == errSecSuccess {
-        return Ok(());
-    }
     if status != errSecItemNotFound {
-        return Err(error(status));
+        return checked(status);
     }
     // SAFETY: Security's keys are immutable CFStrings that live for the whole process.
     unsafe {
@@ -100,12 +99,7 @@ pub fn store(ip: &str, login: &Login, save: bool) -> Result<(), String> {
         query.set(kSecAttrLabel, &label);
     }
     // SAFETY: the dictionary now fully describes the item to add; no result pointer is wanted.
-    let status = unsafe { SecItemAdd(query.as_opaque(), std::ptr::null_mut()) };
-    if status == errSecSuccess {
-        Ok(())
-    } else {
-        Err(error(status))
-    }
+    checked(unsafe { SecItemAdd(query.as_opaque(), std::ptr::null_mut()) })
 }
 
 /// Length-prefixed UTF-8 fields, so any byte in any field survives and a short or trailing byte
@@ -171,24 +165,24 @@ mod tests {
         struct Forget(String);
         impl Drop for Forget {
             fn drop(&mut self) {
-                let _ = super::store(&self.0, &Login::default(), false);
+                let _ = store(&self.0, &Login::default(), false);
             }
         }
         let ip = format!("hikview-test-{}", std::process::id());
         let _forget = Forget(ip.clone());
-        let _ = super::store(&ip, &Login::default(), false); // start clean
+        let _ = store(&ip, &Login::default(), false); // start clean
         let login = Login {
             user: "user".into(),
             pass: "pässword\t".into(),
             code: "code".into(),
         };
-        super::store(&ip, &login, true).expect("stores the login");
-        let back = super::load(&ip).expect("loads the login");
+        store(&ip, &login, true).expect("stores the login");
+        let back = load(&ip).expect("loads the login");
         assert_eq!(
             (&back.user, &back.pass, &back.code),
             (&login.user, &login.pass, &login.code)
         );
-        super::store(&ip, &login, false).expect("forgets the login");
-        assert!(super::load(&ip).is_none());
+        store(&ip, &login, false).expect("forgets the login");
+        assert!(load(&ip).is_none());
     }
 }

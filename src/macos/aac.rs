@@ -21,13 +21,11 @@ const NOTHING_MORE: i32 = 0x686b_7621;
 pub struct Aac {
     conv: AudioConverterRef,
     cfg: Config,
-    chans: u32,
     pub rate: u32,
 }
 
 impl Aac {
     pub fn new(cfg: Config) -> Result<Aac, String> {
-        let chans = cfg.chans.max(1);
         let rate = cfg.rate;
         let mut src = AudioStreamBasicDescription {
             mSampleRate: rate as f64,
@@ -36,7 +34,7 @@ impl Aac {
             mBytesPerPacket: 0,
             mFramesPerPacket: 1024,
             mBytesPerFrame: 0,
-            mChannelsPerFrame: chans,
+            mChannelsPerFrame: cfg.chans,
             mBitsPerChannel: 0,
             mReserved: 0,
         };
@@ -46,10 +44,10 @@ impl Aac {
             mFormatFlags: kLinearPCMFormatFlagIsSignedInteger
                 | kAudioFormatFlagIsPacked
                 | kAudioFormatFlagsNativeEndian,
-            mBytesPerPacket: 2 * chans,
+            mBytesPerPacket: 2 * cfg.chans,
             mFramesPerPacket: 1,
-            mBytesPerFrame: 2 * chans,
-            mChannelsPerFrame: chans,
+            mBytesPerFrame: 2 * cfg.chans,
+            mChannelsPerFrame: cfg.chans,
             mBitsPerChannel: 16,
             mReserved: 0,
         };
@@ -80,12 +78,7 @@ impl Aac {
             unsafe { AudioConverterDispose(conv) };
             return Err(format!("AAC decoder: OSStatus {status}"));
         }
-        Ok(Aac {
-            conv,
-            cfg,
-            chans,
-            rate,
-        })
+        Ok(Aac { conv, cfg, rate })
     }
 
     /// Decodes one RTP payload; appends mono PCM to `pcm`.
@@ -99,11 +92,12 @@ impl Aac {
         if au.is_empty() {
             return;
         }
-        let mut out = vec![0i16; MAX_FRAMES * self.chans as usize];
+        let chans = self.cfg.chans;
+        let mut out = vec![0i16; MAX_FRAMES * chans as usize];
         let mut list = AudioBufferList {
             mNumberBuffers: 1,
             mBuffers: [AudioBuffer {
-                mNumberChannels: self.chans,
+                mNumberChannels: chans,
                 mDataByteSize: (out.len() * 2) as u32,
                 mData: out.as_mut_ptr() as *mut c_void,
             }],
@@ -117,7 +111,7 @@ impl Aac {
                 mDataByteSize: au.len() as u32,
             },
             provided: false,
-            chans: self.chans,
+            chans,
         };
         let mut frames = MAX_FRAMES as u32;
         // SAFETY: `input` and its bytes stay put for the call, and the converter copies what it keeps.
@@ -134,15 +128,12 @@ impl Aac {
         if status != 0 && status != NOTHING_MORE {
             return; // corrupt unit: skip it
         }
-        let samples = &out[..(frames as usize * self.chans as usize).min(out.len())];
-        match self.chans {
-            1 => pcm.extend_from_slice(samples),
-            n => pcm.extend(
-                samples
-                    .chunks_exact(n as usize)
-                    .map(|frame| (frame.iter().map(|&s| s as i32).sum::<i32>() / n as i32) as i16),
-            ),
-        }
+        let samples = &out[..(frames as usize * chans as usize).min(out.len())];
+        pcm.extend(
+            samples
+                .chunks_exact(chans as usize)
+                .map(|frame| (frame.iter().map(|&s| s as i32).sum::<i32>() / chans as i32) as i16),
+        );
     }
 }
 
@@ -197,39 +188,26 @@ unsafe extern "C-unwind" fn input_data(
 /// ES_Descriptor -> DecoderConfigDescriptor (MPEG-4 audio, stream type 5) -> DecoderSpecificInfo
 /// holding the AudioSpecificConfig, followed by an SLConfigDescriptor.
 fn es_descriptor(asc: &[u8]) -> Vec<u8> {
-    let mut specific = Vec::new();
-    descriptor(&mut specific, 0x05, asc);
-    let mut config = vec![0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    config.extend_from_slice(&specific);
-    let mut decoder = Vec::new();
-    descriptor(&mut decoder, 0x04, &config);
-    let mut session = Vec::new();
-    descriptor(&mut session, 0x06, &[0x02]);
-    let mut es = vec![0x00, 0x00, 0x00];
-    es.extend_from_slice(&decoder);
-    es.extend_from_slice(&session);
-    let mut out = Vec::new();
-    descriptor(&mut out, 0x03, &es);
-    out
+    let specific = descriptor(0x05, asc);
+    let config = [
+        &[0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        &specific[..],
+    ]
+    .concat();
+    let decoder = descriptor(0x04, &config);
+    let session = descriptor(0x06, &[0x02]);
+    descriptor(0x03, &[&[0, 0, 0], &decoder[..], &session[..]].concat())
 }
 
-fn descriptor(out: &mut Vec<u8>, tag: u8, payload: &[u8]) {
-    out.push(tag);
-    let mut size = [0u8; 8];
-    let mut n = 0;
-    let mut len = payload.len();
-    loop {
-        size[n] = (len & 0x7f) as u8;
-        len >>= 7;
-        n += 1;
-        if len == 0 {
-            break;
-        }
+/// Tag, payload length in 7-bit groups (all but the last with the top bit set), payload.
+fn descriptor(tag: u8, payload: &[u8]) -> Vec<u8> {
+    let mut size = vec![(payload.len() & 0x7f) as u8];
+    let mut rest = payload.len() >> 7;
+    while rest > 0 {
+        size.insert(0, (rest & 0x7f) as u8 | 0x80);
+        rest >>= 7;
     }
-    for i in (0..n).rev() {
-        out.push(size[i] | if i > 0 { 0x80 } else { 0 });
-    }
-    out.extend_from_slice(payload);
+    [&[tag], &size[..], payload].concat()
 }
 
 #[cfg(test)]
@@ -246,6 +224,7 @@ mod tests {
                 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x02, 0x12, 0x10, 0x06, 0x01, 0x02,
             ]
         );
+        assert_eq!(&descriptor(0x05, &[0; 130])[..3], &[0x05, 0x81, 0x02]);
     }
 
     #[test]

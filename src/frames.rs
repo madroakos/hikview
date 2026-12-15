@@ -4,7 +4,7 @@ use crate::depack::{self, Packet};
 use std::rc::Rc;
 
 /// The active parameter sets, as NAL units without start codes.
-#[derive(Default)]
+#[derive(Default, Clone, PartialEq)]
 pub struct Params {
     pub vps: Vec<Vec<u8>>,
     pub sps: Vec<Vec<u8>>,
@@ -92,14 +92,11 @@ impl Assembler {
             self.pending = Params::default();
             self.state = State::Lost(at.ts);
         }
-        match self.state {
-            State::Lost(ts) => {
-                if at.ts == ts {
-                    return out;
-                }
-                self.state = State::NeedKey;
+        if let State::Lost(ts) = self.state {
+            if at.ts == ts {
+                return out;
             }
-            State::NeedKey | State::Running => {}
+            self.state = State::NeedKey;
         }
         if self.open.as_ref().is_some_and(|p| p.ts != at.ts) {
             self.flush(&mut out);
@@ -125,9 +122,7 @@ impl Assembler {
     }
 
     fn add_set(&mut self, kind: SetKind, nal: &[u8], out: &mut Vec<Frame>) {
-        if self.open.is_some() {
-            self.flush(out);
-        }
+        self.flush(out);
         let list = match kind {
             SetKind::Vps => &mut self.pending.vps,
             SetKind::Sps => &mut self.pending.sps,
@@ -153,17 +148,19 @@ impl Assembler {
     }
 
     fn apply_pending(&mut self) {
-        let p = std::mem::take(&mut self.pending);
-        let cur = Rc::clone(&self.params);
-        let vps = (!p.vps.is_empty() && p.vps != cur.vps).then_some(p.vps);
-        let sps = (!p.sps.is_empty() && p.sps != cur.sps).then_some(p.sps);
-        let pps = (!p.pps.is_empty() && p.pps != cur.pps).then_some(p.pps);
-        if vps.is_some() || sps.is_some() || pps.is_some() {
-            self.params = Rc::new(Params {
-                vps: vps.unwrap_or_else(|| cur.vps.clone()),
-                sps: sps.unwrap_or_else(|| cur.sps.clone()),
-                pps: pps.unwrap_or_else(|| cur.pps.clone()),
-            });
+        let pending = std::mem::take(&mut self.pending);
+        let mut p = (*self.params).clone();
+        if !pending.vps.is_empty() {
+            p.vps = pending.vps;
+        }
+        if !pending.sps.is_empty() {
+            p.sps = pending.sps;
+        }
+        if !pending.pps.is_empty() {
+            p.pps = pending.pps;
+        }
+        if p != *self.params {
+            self.params = Rc::new(p);
         }
     }
 
@@ -338,7 +335,6 @@ mod tests {
     fn marker_ends_picture() {
         for c in CODECS {
             let mut a = Assembler::new(c.h265());
-            a.begin();
             let first = c.slice(true, true, 0);
             let cont = c.slice(true, false, 1);
             let mut nals = c.sets(1, 1);
@@ -355,7 +351,6 @@ mod tests {
     fn timestamp_change_ends_picture_without_marker() {
         for c in CODECS {
             let mut a = Assembler::new(c.h265());
-            a.begin();
             let key = c.slice(true, true, 0);
             let p = c.slice(false, true, 1);
             let mut nals = c.sets(1, 1);
@@ -374,7 +369,6 @@ mod tests {
     fn several_slices_in_one_picture() {
         for c in CODECS {
             let mut a = Assembler::new(c.h265());
-            a.begin();
             let (s0, s1, s2) = (
                 c.slice(true, true, 0),
                 c.slice(true, false, 1),
@@ -403,7 +397,6 @@ mod tests {
     fn parameter_sets_go_to_params_and_other_nals_vanish() {
         for c in CODECS {
             let mut a = Assembler::new(c.h265());
-            a.begin();
             let (s0, s1) = (c.slice(true, true, 0), c.slice(true, false, 1));
             let ignored = c.ignored();
             let mut nals = c.sets(2, 3);
@@ -427,7 +420,6 @@ mod tests {
     fn waits_for_keyframe() {
         for c in CODECS {
             let mut a = Assembler::new(c.h265());
-            a.begin();
             let p = c.slice(false, true, 0);
             assert!(send(&mut a, 1, 10, true, &[p.clone()]).is_empty());
             assert!(send(&mut a, 2, 20, false, &c.sets(1, 1)).is_empty());
@@ -446,7 +438,6 @@ mod tests {
     fn withholds_keyframe_with_incomplete_sets() {
         for c in CODECS {
             let mut a = Assembler::new(c.h265());
-            a.begin();
             let k = c.slice(true, true, 0);
             assert!(send(&mut a, 1, 10, true, &[k.clone()]).is_empty());
             let mut partial = Vec::new();
@@ -464,7 +455,6 @@ mod tests {
 
         let c = Codec::H265;
         let mut a = Assembler::new(true);
-        a.begin();
         let k = c.slice(true, true, 0);
         let mut no_vps = vec![c.sps(1), c.pps(1)];
         assert!(send(&mut a, 1, 10, false, &no_vps).is_empty());
@@ -481,7 +471,6 @@ mod tests {
     fn params_change_at_next_picture_and_reuse_rc() {
         for c in CODECS {
             let mut a = Assembler::new(c.h265());
-            a.begin();
             let f1 = send(&mut a, 1, 10, true, &key_packet(c, 0));
             assert_eq!(f1.len(), 1);
             let p0 = Rc::clone(&f1[0].params);
@@ -526,7 +515,6 @@ mod tests {
     fn keeps_several_sets_and_dedupes_them() {
         for c in CODECS {
             let mut a = Assembler::new(c.h265());
-            a.begin();
             let f = send(&mut a, 1, 10, true, &key_packet(c, 0));
             assert_eq!(f.len(), 1);
             let p = c.slice(false, true, 1);
@@ -542,7 +530,6 @@ mod tests {
     fn loss_in_p_picture_recovers_at_next_keyframe() {
         for c in CODECS {
             let mut a = Assembler::new(c.h265());
-            a.begin();
             let f = send(&mut a, 1, 100, true, &key_packet(c, 0));
             assert_eq!(f.len(), 1);
             let p = c.slice(false, true, 1);
@@ -559,7 +546,6 @@ mod tests {
     fn loss_in_keyframe_middle_recovers_at_next_keyframe() {
         for c in CODECS {
             let mut a = Assembler::new(c.h265());
-            a.begin();
             let f = send(&mut a, 1, 100, true, &key_packet(c, 0));
             assert_eq!(f.len(), 1);
             let k0 = c.slice(true, true, 1);
@@ -577,7 +563,6 @@ mod tests {
     fn loss_at_keyframe_start_recovers_at_next_keyframe() {
         for c in CODECS {
             let mut a = Assembler::new(c.h265());
-            a.begin();
             let f = send(&mut a, 1, 100, true, &key_packet(c, 0));
             assert_eq!(f.len(), 1);
             let k1 = c.slice(true, false, 1);
@@ -594,7 +579,6 @@ mod tests {
     fn sequence_wrap_is_not_loss() {
         for c in CODECS {
             let mut a = Assembler::new(c.h265());
-            a.begin();
             let f = send(&mut a, 65535, 100, true, &key_packet(c, 0));
             assert_eq!(f.len(), 1);
             let p = c.slice(false, true, 1);
@@ -609,7 +593,6 @@ mod tests {
     fn begin_after_jump_accepts_next_keyframe() {
         for c in CODECS {
             let mut a = Assembler::new(c.h265());
-            a.begin();
             assert_eq!(send(&mut a, 1, 100, true, &key_packet(c, 0)).len(), 1);
             let p = c.slice(false, true, 1);
             assert!(send(&mut a, 2, 200, false, &[p]).is_empty());
@@ -625,7 +608,6 @@ mod tests {
     fn need_key_drops_pictures_until_keyframe() {
         for c in CODECS {
             let mut a = Assembler::new(c.h265());
-            a.begin();
             assert_eq!(send(&mut a, 1, 100, true, &key_packet(c, 0)).len(), 1);
             let p0 = c.slice(false, true, 1);
             let p1 = c.slice(false, false, 2);
@@ -648,7 +630,6 @@ mod tests {
     fn continuation_slice_without_open_picture_is_dropped() {
         for c in CODECS {
             let mut a = Assembler::new(c.h265());
-            a.begin();
             assert_eq!(send(&mut a, 1, 100, true, &key_packet(c, 0)).len(), 1);
             let cont = c.slice(false, false, 1);
             assert!(send(&mut a, 2, 200, true, &[cont]).is_empty());
@@ -663,7 +644,6 @@ mod tests {
     fn empty_and_short_nals_do_not_panic() {
         for c in CODECS {
             let mut a = Assembler::new(c.h265());
-            a.begin();
             assert!(a.push(&[], packet(1, 10, true)).is_empty());
             let short = if c.h265() {
                 vec![vec![0x20u8], vec![0x28, 1]]
@@ -682,7 +662,6 @@ mod tests {
     fn start_code_lengths_and_trailing_zero_bytes() {
         for c in CODECS {
             let mut a = Assembler::new(c.h265());
-            a.begin();
             let mut k = c.slice(true, true, 0);
             k.push(0);
             let mut bytes = Vec::new();

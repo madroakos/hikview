@@ -2,7 +2,7 @@
 
 use super::video::Renderer;
 use crate::player::Rect;
-use dispatch2::{DispatchQueue, run_on_main};
+use dispatch2::{DispatchQueue, MainThreadBound, run_on_main};
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
@@ -32,8 +32,12 @@ struct Entry {
 
 thread_local! {
     static WINDOWS: RefCell<HashMap<u64, Entry>> = RefCell::new(HashMap::new());
-    static GRAVEYARD: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
     static NEXT_ID: Cell<u64> = const { Cell::new(1) };
+}
+
+/// The open window with `id`, if any.
+fn window(id: u64) -> Option<Retained<NSWindow>> {
+    WINDOWS.with(|windows| windows.borrow().get(&id).map(|e| e.window.clone()))
 }
 
 /// A window from a session thread; dropping it closes the window.
@@ -55,9 +59,7 @@ impl Handle {
         let id = self.id;
         let title = title.to_string();
         DispatchQueue::main().exec_async(move || {
-            let window =
-                WINDOWS.with(|windows| windows.borrow().get(&id).map(|e| e.window.clone()));
-            if let Some(window) = window {
+            if let Some(window) = window(id) {
                 window.setTitle(&NSString::from_str(&title));
             }
         });
@@ -68,11 +70,8 @@ impl Drop for Handle {
     fn drop(&mut self) {
         let id = self.id;
         DispatchQueue::main().exec_async(move || {
-            let entry = WINDOWS.with(|windows| windows.borrow_mut().remove(&id));
-            if let Some(entry) = entry {
-                entry.window.close();
-                GRAVEYARD.with(|graveyard| graveyard.borrow_mut().push(entry));
-                clear_graveyard_later();
+            if let Some(window) = window(id) {
+                window.close();
             }
         });
     }
@@ -80,29 +79,24 @@ impl Drop for Handle {
 
 /// Closes every camera window still open.
 pub fn close_all() {
-    let entries: Vec<Entry> =
-        WINDOWS.with(|windows| windows.borrow_mut().drain().map(|(_, e)| e).collect());
-    if entries.is_empty() {
-        return;
+    let windows: Vec<Retained<NSWindow>> = WINDOWS.with(|windows| {
+        windows
+            .borrow()
+            .values()
+            .map(|e| e.window.clone())
+            .collect()
+    });
+    for window in windows {
+        window.close();
     }
-    for entry in entries {
-        entry.window.close();
-        GRAVEYARD.with(|graveyard| graveyard.borrow_mut().push(entry));
-    }
-    clear_graveyard_later();
 }
 
-pub fn open(
-    title: &str,
-    size: (i32, i32),
-    on_top: bool,
-    pos: Option<Rect>,
-) -> Result<(Handle, Renderer), String> {
+pub fn open(title: &str, size: (i32, i32), on_top: bool, pos: Option<Rect>) -> (Handle, Renderer) {
     let title = title.to_string();
     run_on_main(move |mtm| {
         let content = NSRect::new(
             NSPoint::new(0.0, 0.0),
-            NSSize::new(size.0.max(1) as f64, size.1.max(1) as f64),
+            NSSize::new(size.0 as f64, size.1 as f64),
         );
         let style = NSWindowStyleMask::Titled
             | NSWindowStyleMask::Closable
@@ -156,7 +150,7 @@ pub fn open(
         *shared.rect.lock().unwrap() = Some(frame_rect(&window));
         let _ = window.makeFirstResponder(Some(&view));
         window.makeKeyAndOrderFront(None);
-        Ok((Handle { id, shared }, renderer))
+        (Handle { id, shared }, renderer)
     })
 }
 
@@ -173,7 +167,7 @@ fn content_view(mtm: MainThreadMarker, size: NSSize) -> (Retained<VideoView>, Re
     view.setLayer(Some(&layer)); // before wantsLayer: that order makes the view host our layer
     view.setWantsLayer(true);
     // SAFETY: the renderer belongs to this main-thread layer and accepts background enqueues.
-    let renderer = Renderer::new(unsafe { layer.sampleBufferRenderer() });
+    let renderer = Renderer(unsafe { layer.sampleBufferRenderer() });
     (view, renderer)
 }
 
@@ -238,8 +232,8 @@ define_class!(
             let entry = WINDOWS.with(|windows| windows.borrow_mut().remove(&id));
             if let Some(entry) = entry {
                 // this delegate is running the callback, so release it after the callback returns
-                GRAVEYARD.with(|graveyard| graveyard.borrow_mut().push(entry));
-                clear_graveyard_later();
+                let entry = MainThreadBound::new(entry, self.mtm());
+                DispatchQueue::main().exec_async(move || drop(entry));
             }
         }
     }
@@ -269,11 +263,6 @@ impl Delegate {
             *self.ivars().shared.rect.lock().unwrap() = Some(rect);
         }
     }
-}
-
-/// Drops the registry entries of closed windows once this main-queue callback has returned.
-fn clear_graveyard_later() {
-    DispatchQueue::main().exec_async(|| GRAVEYARD.with(|graveyard| graveyard.borrow_mut().clear()));
 }
 
 // A view that shows the display layer and takes Esc (close) and double-click (zoom).

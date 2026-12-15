@@ -21,7 +21,7 @@ impl Sink {
         on_top: bool,
         pos: Option<Rect>,
     ) -> Result<Sink, String> {
-        let (handle, renderer) = window::open(title, size, on_top, pos)?;
+        let (handle, renderer) = window::open(title, size, on_top, pos);
         Ok(Sink {
             handle,
             assembler: Assembler::new(h265),

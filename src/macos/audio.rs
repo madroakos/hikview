@@ -49,7 +49,6 @@ pub struct Audio {
 
 impl Audio {
     pub fn new(rate: u32) -> Result<Audio, String> {
-        let rate = rate.max(1);
         let mut format = AudioStreamBasicDescription {
             mSampleRate: rate as f64,
             mFormatID: kAudioFormatLinearPCM,
@@ -159,9 +158,6 @@ unsafe extern "C-unwind" fn callback(
     _queue: AudioQueueRef,
     buffer: AudioQueueBufferRef,
 ) {
-    if user.is_null() || buffer.is_null() {
-        return;
-    }
     // SAFETY: `user` is the pool that `Audio` keeps alive for as long as the queue exists.
     let pool = unsafe { &*(user as *const Mutex<Pool>) };
     // SAFETY: the queue passes back a buffer this module allocated and tagged with its slot.

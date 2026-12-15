@@ -12,10 +12,7 @@ pub fn dir() -> Option<PathBuf> {
     return Some(PathBuf::from(std::env::var_os("APPDATA")?).join("HikView"));
     #[cfg(target_os = "macos")]
     return Some(
-        PathBuf::from(std::env::var_os("HOME")?)
-            .join("Library")
-            .join("Application Support")
-            .join("HikView"),
+        PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support/HikView"),
     );
     #[cfg(not(any(windows, target_os = "macos")))]
     None

@@ -5,8 +5,7 @@ Windows and macOS.
 It finds the devices, lists their cameras and plays any of them live, with or without
 audio. It's built to stay out of the way. On Windows it is a ~450 KB exe with video
 decoded and scaled on the GPU: a 1080p stream costs about 2% of one CPU core, so it can
-run next to a game. (Those numbers are Windows measurements. macOS has not been measured
-yet.)
+run next to a game.
 
 > Not affiliated with or endorsed by Hikvision. "Hikvision" is a trademark of its owner
 > and is used here only to say which devices this tool works with.
@@ -33,8 +32,8 @@ yet.)
   (`%APPDATA%\HikView\settings.txt` on Windows, `~/Library/Application Support/HikView/settings.txt` on macOS).
 - **Encrypted streams** ("stream encryption" with the device verification code) are decrypted.
   The key format is detected automatically.
-- **Saved logins** stay private: Windows encrypts them with DPAPI, macOS keeps them in the
-  login Keychain under "HikView". On either platform, only your account on this computer can read them.
+- **Saved logins** are encrypted with DPAPI on Windows and stored in the login Keychain on
+  macOS, so only your account on this computer can read them.
 
 ## How video is played
 
@@ -57,9 +56,8 @@ lightest, extension-free playback.
 
 **macOS**
 
-Apple's own decoder plays both **H.264** and **H.265/HEVC**, and HikView renders its output
-straight into the window. No extension, no fallback player, and no need to change the
-camera's codec.
+Apple's own decoder plays both **H.264** and **H.265/HEVC**. HikView needs no extension or
+fallback player there.
 
 ## Using it
 
@@ -80,19 +78,17 @@ The build produces `target/HikView-macOS.zip` with the app inside (see
 1. Unzip it and drag **HikView.app** into your Applications folder.
 2. Open it. If macOS says it could not verify the app, because it was built on another
    machine and is not notarized, click Done and approve it once under System Settings >
-   Privacy & Security > **Open Anyway**.
+   Privacy & Security > **Open Anyway**. If it still does not open, remove the download mark
+   in Terminal and open it again: `xattr -dr com.apple.quarantine /Applications/HikView.app`
 3. Allow **Local Network** access when macOS asks. Without it macOS blocks HikView from
    finding and reaching your devices. You can change it later under System Settings >
    Privacy & Security > Local Network.
 
-The signature is ad hoc, so to macOS every new build is a different app: after an update it
+The signature is ad hoc, so to macOS every new build is a different app. After an update it
 can ask for Local Network access again, and for permission to read a login that the previous
 build saved in the Keychain.
 
 ## Building
-
-The AAC test needs a sample: set `HIKVIEW_AAC_TEST` to an ADTS `.aac` file (e.g. made with
-`ffmpeg -f lavfi -i sine -t 2 -c:a aac -f adts t.aac`), otherwise it is skipped.
 
 ### Windows
 
@@ -114,26 +110,19 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 scripts/bundle-macos.sh
 ```
 
-The script builds both architectures with macOS 14 as the minimum, joins them with `lipo`,
-builds the app icon from `logo/hikview-256.png`, signs the bundle ad hoc, verifies the
-signature and the Info.plist, and writes `target/HikView.app` and
-`target/HikView-macOS.zip`. It can be run again after a change; it rebuilds the bundle from
-scratch. `scripts/bundle-macos.sh --native` builds only this Mac's architecture and skips
-`lipo`.
+The script builds both architectures with macOS 14 as the minimum and writes
+`target/HikView.app` and `target/HikView-macOS.zip`. With `--native` it builds only this
+Mac's architecture.
 
 ### Tests
 
-The shared protocol code is tested on Linux (and macOS) with:
+Run `cargo test`. Linux runs the tests of the shared code. Windows and macOS also run the
+tests of their own code. Two tests are skipped unless you set a variable:
 
-```
-cargo test --locked
-```
-
-Two optional test groups need an environment variable:
-
-- `HIKVIEW_AAC_TEST`, set to an ADTS `.aac` file, enables the AAC tests.
-- `HIKVIEW_KEYCHAIN_TEST=1` (macOS only) lets the store test touch the real login Keychain;
-  it cleans up after itself.
+- `HIKVIEW_AAC_TEST` names an ADTS `.aac` file for the AAC decoder test. To make one, run
+  `ffmpeg -f lavfi -i sine -t 2 -c:a aac -f adts t.aac`.
+- `HIKVIEW_KEYCHAIN_TEST=1` (macOS only) lets the saved-login test write to the real login
+  Keychain. The test deletes its entry afterwards.
 
 ### Developer check without a camera
 
