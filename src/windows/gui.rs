@@ -1,9 +1,10 @@
 //! Main window: scan -> devices -> Connect (login) -> cameras -> Play / Play with audio.
 
+use super::sink::ERR_NO_HEVC;
+use super::store;
 use crate::net::{self, Camera, Device, Login};
 use crate::player::{self, Req};
 use crate::settings;
-use crate::store;
 use native_windows_derive::NwgUi;
 use native_windows_gui as nwg;
 use std::cell::RefCell;
@@ -466,7 +467,7 @@ impl App {
             player::log(&format!("{}: ended: {res:?}", r.title));
             match res {
                 Ok(()) => send(Msg::Status(format!("{} closed.", r.title))),
-                Err(e) if e == player::ERR_NO_HEVC && !switch => send(Msg::NeedHevc(r)),
+                Err(e) if e == ERR_NO_HEVC && !switch => send(Msg::NeedHevc(r)),
                 Err(e) => send(Msg::Error(format!("{}: {e}", r.title))),
             }
         });

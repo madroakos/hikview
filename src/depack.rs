@@ -79,6 +79,23 @@ pub fn parse_rtp(p: &[u8]) -> Option<(std::ops::Range<usize>, bool)> {
     (off <= end).then_some((off..end, ext))
 }
 
+/// Splits an Annex-B byte stream into NAL units, each keeping its start code.
+pub fn split_annexb(d: &[u8]) -> Vec<&[u8]> {
+    let starts: Vec<usize> = (0..d.len().saturating_sub(3))
+        .filter(|&i| {
+            d[i] == 0
+                && d[i + 1] == 0
+                && (d[i + 2] == 1 || (d[i + 2] == 0 && d.get(i + 3) == Some(&1)))
+        })
+        .filter(|&i| i == 0 || d[i - 1] != 0)
+        .collect();
+    starts
+        .iter()
+        .enumerate()
+        .map(|(k, &s)| &d[s..starts.get(k + 1).copied().unwrap_or(d.len())])
+        .collect()
+}
+
 #[derive(Default)]
 pub struct Depack {
     pub h265: bool,
@@ -394,6 +411,13 @@ mod tests {
         let (r, ext) = parse_rtp(&p).unwrap();
         assert!(ext);
         assert_eq!(&p[r], &[0x65, 9, 9]);
+    }
+
+    #[test]
+    fn split_annexb_keeps_start_codes() {
+        let d = [0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 2, 0, 0, 0, 1, 0x65, 3];
+        let n = super::split_annexb(&d);
+        assert_eq!(n, vec![&d[0..6], &d[6..11], &d[11..]]);
     }
 
     #[test]

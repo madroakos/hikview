@@ -81,13 +81,15 @@ file through the same output path. The result goes to the log.
 |---|---|
 | `src/net.rs` | SADP discovery, RTSP + digest auth, SDP, ISAPI camera list |
 | `src/depack.rs` | RTP → H.264/H.265 NAL units, stream decryption, G.711 |
-| `src/video.rs` | Media Foundation decoder + D3D11 rendering |
-| `src/audio.rs` | WASAPI output |
-| `src/aac.rs` | AAC over RTP (RFC 3640) through Windows' AAC decoder |
+| `src/aac.rs` | AAC over RTP (RFC 3640) splitting and config |
 | `src/settings.rs` | Remembered options and window positions |
-| `src/player.rs` | One camera session; ffplay fallback |
-| `src/store.rs` | DPAPI-protected saved logins |
-| `src/gui.rs` | The window (native-windows-gui) |
+| `src/player.rs` | One camera session |
+| `src/windows/video.rs` | Media Foundation decoder + D3D11 rendering |
+| `src/windows/audio.rs` | WASAPI output |
+| `src/windows/aac.rs` | AAC through Windows' AAC decoder |
+| `src/windows/sink.rs` | Camera output window; ffplay fallback |
+| `src/windows/store.rs` | DPAPI-protected saved logins |
+| `src/windows/gui.rs` | The window (native-windows-gui) |
 
 ## License
 

@@ -1,23 +1,22 @@
 //! One camera: RTSP session -> depacketize/decrypt -> GPU window (or ffplay fallback) + audio.
 
-use crate::aac::Aac;
-use crate::audio::Audio;
+use crate::aac::Config;
 use crate::depack::{self, Depack};
 use crate::net::{self, Login, Rtsp};
+use crate::platform::{self, Aac, Audio, Sink};
 use crate::settings;
-use crate::video::{self, Video};
 use std::io::{ErrorKind, Read, Write};
-use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
-use windows::Win32::System::JobObjects::*;
-use windows::Win32::System::Threading::GetCurrentProcess;
 
-/// H.265 with neither Windows' HEVC decoder nor ffplay: the GUI offers fixes.
-pub const ERR_NO_HEVC: &str = "This camera sends H.265, which this PC can't decode.";
+/// An outer window rect in the platform's own screen coordinates.
+#[derive(Clone, Copy)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
 
 #[derive(Clone)]
 pub struct Req {
@@ -30,12 +29,12 @@ pub struct Req {
     pub title: String,
 }
 
-/// Appends to %APPDATA%\HikView\hikview.log (or the file HIKVIEW_LOG names).
+/// Appends to hikview.log in the HikView data folder (or the file HIKVIEW_LOG names).
 pub fn log(msg: &str) {
     let path = std::env::var_os("HIKVIEW_LOG")
         .map(PathBuf::from)
         .or_else(|| {
-            let dir = PathBuf::from(std::env::var_os("APPDATA")?).join("HikView");
+            let dir = settings::dir()?;
             std::fs::create_dir_all(&dir).ok()?;
             Some(dir.join("hikview.log"))
         });
@@ -50,179 +49,6 @@ pub fn log(msg: &str) {
     {
         let _ = writeln!(f, "{msg}");
     }
-}
-
-/// Puts this process in a job that kills child processes (ffplay fallbacks) when HikView exits.
-pub fn init_job() {
-    unsafe {
-        let Ok(job) = CreateJobObjectW(None, None) else {
-            return;
-        };
-        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let _ = SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            &info as *const _ as _,
-            size_of_val(&info) as u32,
-        );
-        let _ = AssignProcessToJobObject(job, GetCurrentProcess());
-        // the handle stays open for the life of the process on purpose
-    }
-}
-
-fn com_init() {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
-}
-
-// ───────────────────────────── output: native window or ffplay ─────────────────────────────
-
-enum Sink {
-    Native(HWND, Video),
-    Ffplay(Child),
-}
-
-impl Sink {
-    fn alive(&mut self) -> bool {
-        match self {
-            Sink::Native(h, _) => video::pump(*h),
-            Sink::Ffplay(c) => matches!(c.try_wait(), Ok(None)),
-        }
-    }
-
-    fn video(&mut self, data: &[u8]) -> Result<(), String> {
-        match self {
-            Sink::Native(_, v) => v.decode(data),
-            Sink::Ffplay(c) => c
-                .stdin
-                .as_mut()
-                .unwrap()
-                .write_all(data)
-                .map_err(|_| "player closed".into()),
-        }
-    }
-}
-
-impl Drop for Sink {
-    fn drop(&mut self) {
-        match self {
-            Sink::Native(h, _) => video::close_window(*h),
-            Sink::Ffplay(c) => {
-                let _ = c.kill();
-            }
-        }
-    }
-}
-
-/// ffplay.exe next to hikview.exe, else on PATH.
-pub fn ffplay_path() -> Option<PathBuf> {
-    let local = std::env::current_exe().ok()?.with_file_name("ffplay.exe");
-    if local.exists() {
-        return Some(local);
-    }
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|d| d.join("ffplay.exe"))
-        .find(|p| p.exists())
-}
-
-fn fallback(
-    h265: bool,
-    title: &str,
-    on_top: bool,
-    size: (i32, i32),
-    pos: Option<RECT>,
-    why: &str,
-) -> Result<Sink, String> {
-    let Some(exe) = ffplay_path() else {
-        if h265 {
-            return Err(ERR_NO_HEVC.into());
-        }
-        return Err(format!(
-            "Windows can't play this H.264 stream ({why}). Put ffplay.exe next to hikview.exe to play it with FFmpeg instead."
-        ));
-    };
-    log(&format!("{title}: falling back to ffplay ({why})"));
-    // same window size/place as the native window; otherwise ffplay opens at the video's own size,
-    // which for HD can be larger than the screen (title bar off-screen)
-    let (w, h, left, top) = match pos {
-        Some(p) => (
-            (p.right - p.left - 16).max(160),
-            (p.bottom - p.top - 39).max(120),
-            Some(p.left + 8),
-            Some(p.top + 31),
-        ),
-        None => (size.0, size.1, None, None),
-    };
-    let geo: Vec<String> = [
-        ("-x", Some(w)),
-        ("-y", Some(h)),
-        ("-left", left),
-        ("-top", top),
-    ]
-    .into_iter()
-    .filter_map(|(k, v)| v.map(|v| [k.to_string(), v.to_string()]))
-    .flatten()
-    .collect();
-    let ff_title = format!("{title} (ffplay)");
-    let mut args = vec![
-        "-hide_banner",
-        "-loglevel",
-        "quiet",
-        "-fflags",
-        "nobuffer",
-        "-flags",
-        "low_delay",
-        "-framedrop",
-        "-autoexit",
-        "-window_title",
-        &ff_title,
-    ];
-    args.extend(geo.iter().map(String::as_str));
-    if on_top {
-        args.push("-alwaysontop");
-    }
-    // -framerate 60: raw streams carry no timestamps; a high nominal rate shows each frame on arrival
-    args.extend([
-        "-f",
-        if h265 { "hevc" } else { "h264" },
-        "-framerate",
-        "60",
-        "-i",
-        "pipe:0",
-    ]);
-    Command::new(exe)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(0x0800_0000 | 0x0000_4000) // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
-        .spawn()
-        .map(Sink::Ffplay)
-        .map_err(|e| format!("could not start ffplay: {e}"))
-}
-
-fn open_sink(
-    h265: bool,
-    title: &str,
-    size: (i32, i32),
-    on_top: bool,
-    pos: Option<RECT>,
-) -> Result<Sink, String> {
-    let why = if video::find_decoder(h265).is_none() {
-        "no Windows decoder installed".to_string()
-    } else {
-        let hwnd = video::create_window(title, size.0, size.1, on_top, pos)?;
-        match Video::new(hwnd, h265) {
-            Ok(v) => return Ok(Sink::Native(hwnd, v)),
-            Err(e) => {
-                video::close_window(hwnd);
-                e
-            }
-        }
-    };
-    fallback(h265, title, on_top, size, pos, &why)
 }
 
 // ───────────────────────────── a camera session ─────────────────────────────
@@ -259,12 +85,11 @@ fn win_key(r: &Req) -> String {
 /// Plays one camera until its window is closed. Reconnects on its own when the network or
 /// device drops; `note` reports non-fatal problems (e.g. no audio).
 pub fn play(r: &Req, note: &dyn Fn(String)) -> Result<(), String> {
-    com_init();
-    video::mf_startup();
+    platform::session_init();
     let mut out: Option<(Sink, bool)> = None; // the window (or ffplay) and its codec, kept across reconnects
     let mut rect = settings::get(&win_key(r)).and_then(|v| {
         let n: Vec<i32> = v.split(' ').filter_map(|x| x.parse().ok()).collect();
-        (n.len() == 4).then(|| RECT {
+        (n.len() == 4).then(|| Rect {
             left: n[0],
             top: n[1],
             right: n[2],
@@ -290,9 +115,7 @@ pub fn play(r: &Req, note: &dyn Fn(String)) -> Result<(), String> {
             wait = 2; // it had been running fine: start the backoff over
         }
         log(&format!("{}: {}; reconnecting in {wait} s", r.title, f.msg));
-        if let Sink::Native(h, _) = sink {
-            video::set_title(*h, &format!("{} - reconnecting…", r.title));
-        }
+        sink.set_title(&format!("{} - reconnecting…", r.title));
         let until = Instant::now() + Duration::from_secs(wait);
         let mut closed = false;
         while Instant::now() < until {
@@ -319,7 +142,7 @@ pub fn play(r: &Req, note: &dyn Fn(String)) -> Result<(), String> {
 fn session(
     r: &Req,
     out: &mut Option<(Sink, bool)>,
-    rect: &mut Option<RECT>,
+    rect: &mut Option<Rect>,
     first: bool,
     note: &dyn Fn(String),
 ) -> Result<(), Fail> {
@@ -371,7 +194,7 @@ fn session(
                     && matches!(a.codec.as_str(), "PCMU" | "PCMA" | "MPEG4-GENERIC") =>
             {
                 let dec = if a.codec == "MPEG4-GENERIC" {
-                    Aac::new(a).map(AudioIn::Aac)
+                    Config::from_track(a).and_then(Aac::new).map(AudioIn::Aac)
                 } else {
                     Ok(AudioIn::G711 {
                         alaw: a.codec == "PCMA",
@@ -414,14 +237,12 @@ fn session(
     if out.is_none() {
         let size = if r.sub { (800, 450) } else { (1280, 720) };
         *out = Some((
-            open_sink(h265, &shown, size, r.on_top, *rect).map_err(fatal)?,
+            Sink::open(h265, &shown, size, r.on_top, *rect).map_err(fatal)?,
             h265,
         ));
     }
     let (sink, _) = out.as_mut().unwrap();
-    if let Sink::Native(h, _) = sink {
-        video::set_title(*h, &shown);
-    }
+    sink.begin(&shown);
 
     let mut dp = Depack::new(h265, &r.login.code);
     let mut acc = std::mem::take(&mut s.buf);
@@ -433,16 +254,13 @@ fn session(
         .ok(); // short, so the window stays responsive
     let (mut last_data, mut last_ping, mut last_rect) =
         (Instant::now(), Instant::now(), Instant::now());
-    let mut switched = false;
 
     let result = loop {
         if !sink.alive() {
             break Ok(()); // window closed
         }
         if last_rect.elapsed() > Duration::from_secs(1) {
-            if let Sink::Native(h, _) = sink {
-                *rect = video::normal_rect(*h).or(*rect);
-            }
+            *rect = sink.rect().or(*rect);
             last_rect = Instant::now();
         }
         // interleaved frames: '$' channel len16 payload
@@ -470,21 +288,7 @@ fn session(
                     if dp.err.is_some() {
                         break;
                     }
-                    if vbuf.is_empty() {
-                        continue;
-                    }
-                    if let Err(e) = sink.video(&vbuf) {
-                        if !sink.alive() {
-                            break; // the user closed ffplay between checks
-                        }
-                        // GPU path failed mid-stream: hand over to ffplay once
-                        if switched || !matches!(sink, Sink::Native(..)) {
-                            return Err(fatal(e));
-                        }
-                        switched = true;
-                        let size = if r.sub { (800, 450) } else { (1280, 720) };
-                        *sink = fallback(h265, &shown, r.on_top, size, *rect, &e).map_err(fatal)?;
-                    }
+                    sink.video(&vbuf).map_err(fatal)?;
                 }
                 2 => {
                     pcm.clear();
@@ -556,10 +360,10 @@ fn session(
     if !dp.calibrated() {
         log(&format!("  first NALs:\n  {}", dp.trace.join("\n  ")));
     }
-    if let Sink::Native(_, v) = sink {
+    if let Some(frames) = sink.frames() {
         log(&format!(
             "{}: {} frames shown on the GPU so far",
-            r.title, v.frames
+            r.title, frames
         ));
     }
     result
@@ -567,13 +371,12 @@ fn session(
 
 /// Developer check: plays a raw .h264/.h265 file through the same output path.
 pub fn play_file(path: &str) -> Result<String, String> {
-    com_init();
-    video::mf_startup();
+    platform::session_init();
     let data = std::fs::read(path).map_err(|e| e.to_string())?;
     let h265 = path.ends_with(".h265") || path.ends_with(".hevc");
-    let mut sink = open_sink(h265, "HikView test", (800, 450), false, None)?;
+    let mut sink = Sink::open(h265, "HikView test", (800, 450), false, None)?;
     let mut nals = 0;
-    for nal in split_annexb(&data) {
+    for nal in depack::split_annexb(&data) {
         if !sink.alive() {
             break;
         }
@@ -583,38 +386,8 @@ pub fn play_file(path: &str) -> Result<String, String> {
     }
     std::thread::sleep(Duration::from_millis(500));
     sink.alive();
-    Ok(match &sink {
-        Sink::Native(_, v) => format!(
-            "native GPU path: {nals} NAL units fed, {} frames shown",
-            v.frames
-        ),
-        Sink::Ffplay(_) => format!("ffplay fallback: {nals} NAL units fed"),
+    Ok(match sink.frames() {
+        Some(frames) => format!("native GPU path: {nals} NAL units fed, {frames} frames shown"),
+        None => format!("ffplay fallback: {nals} NAL units fed"),
     })
-}
-
-/// Splits an Annex-B byte stream into NAL units, each keeping its start code.
-pub fn split_annexb(d: &[u8]) -> Vec<&[u8]> {
-    let starts: Vec<usize> = (0..d.len().saturating_sub(3))
-        .filter(|&i| {
-            d[i] == 0
-                && d[i + 1] == 0
-                && (d[i + 2] == 1 || (d[i + 2] == 0 && d.get(i + 3) == Some(&1)))
-        })
-        .filter(|&i| i == 0 || d[i - 1] != 0)
-        .collect();
-    starts
-        .iter()
-        .enumerate()
-        .map(|(k, &s)| &d[s..starts.get(k + 1).copied().unwrap_or(d.len())])
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn split_annexb_keeps_start_codes() {
-        let d = [0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 2, 0, 0, 0, 1, 0x65, 3];
-        let n = super::split_annexb(&d);
-        assert_eq!(n, vec![&d[0..6], &d[6..11], &d[11..]]);
-    }
 }

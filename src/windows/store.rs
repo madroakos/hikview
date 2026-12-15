@@ -9,10 +9,8 @@ use windows::Win32::Security::Cryptography::{
     CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
 };
 
-fn path() -> PathBuf {
-    PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default())
-        .join("HikView")
-        .join("logins.txt")
+fn path() -> Option<PathBuf> {
+    Some(crate::settings::dir()?.join("logins.txt"))
 }
 
 fn dpapi(data: &[u8], protect: bool) -> Option<Vec<u8>> {
@@ -64,7 +62,10 @@ fn unhex(s: &str) -> Vec<u8> {
 }
 
 fn lines() -> Vec<String> {
-    std::fs::read_to_string(path())
+    let Some(p) = path() else {
+        return vec![];
+    };
+    std::fs::read_to_string(p)
         .unwrap_or_default()
         .lines()
         .map(String::from)
@@ -102,7 +103,7 @@ pub fn store(ip: &str, l: &Login, save: bool) -> Result<(), String> {
             hex(&c)
         ));
     }
-    let p = path();
+    let p = path().ok_or("cannot find the HikView data folder")?;
     std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
     std::fs::write(&p, all.join("\n")).map_err(|e| e.to_string())
 }
